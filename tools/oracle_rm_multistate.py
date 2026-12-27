@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -76,6 +77,41 @@ def make_state_input(state_name: str, psz: int) -> bytes:
     raise ValueError(f"unknown state {state_name}")
 
 
+CARGO_BUILD_TIMEOUT = 300
+BATCH_TIMEOUT = 120
+
+
+def _run_cargo_capture(cmd: list[str], *, env: dict[str, str], timeout: int) -> str:
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.communicate()
+        raise
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout)
+    return stdout
+
+
 def find_rust_test_binary() -> Path:
     """Build (if needed) and locate the compiled nv-rs-core unittest binary."""
     env = dict(os.environ)
@@ -91,7 +127,7 @@ def find_rust_test_binary() -> Path:
         "--no-run",
         "--message-format=json",
     ]
-    out = subprocess.check_output(cmd, env=env, text=True)
+    out = _run_cargo_capture(cmd, env=env, timeout=CARGO_BUILD_TIMEOUT)
     for line in out.splitlines():
         if not line.startswith("{"):
             continue
@@ -126,6 +162,7 @@ def run_rust_batch(requests: list[tuple[int, int, bytes]]) -> list[tuple[bool, i
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            timeout=BATCH_TIMEOUT,
         )
         results: list[tuple[bool, int, bytes]] = []
         with out_file.open() as f:
@@ -473,7 +510,7 @@ def run_checks(discover_only: bool = False) -> list[dict]:
     uni_results: dict[int, tuple[bool, str, int, bytes]] = {}
     pass2_indices: list[int] = []
 
-    for idx, (cid, psz, sym, st_name, in_bytes) in enumerate(cases):
+    for idx, (cid, psz, sym, _st_name, in_bytes) in enumerate(cases):
         ok, mode, st, out = exec_one_unicorn(world, cid, psz, sym, in_bytes, allow_guard=False)
         if ok:
             uni_results[idx] = (ok, mode, st, out)
