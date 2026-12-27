@@ -16,25 +16,36 @@ SUITE = ROOT / "tools" / "cuda_parity_suite.c"
 HARNESS_C = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void *mock_dlopen(const char *path, int flags);
 static void *mock_dlsym(void *handle, const char *sym);
 static int mock_dlclose(void *handle);
+static ssize_t mock_read(int fd, void *buf, size_t count);
+static ssize_t mock_write(int fd, const void *buf, size_t count);
+static pid_t mock_waitpid(pid_t pid, int *status, int options);
 
 #define dlopen mock_dlopen
 #define dlsym mock_dlsym
 #define dlclose mock_dlclose
+#define read mock_read
+#define write mock_write
+#define waitpid mock_waitpid
 #define main parity_suite_main
 #include "SUITE_PATH"
 #undef main
 #undef dlopen
 #undef dlsym
 #undef dlclose
+#undef read
+#undef write
+#undef waitpid
 
 typedef struct { unsigned char reserved[64]; } TestIpcMemHandle;
 typedef struct { unsigned char reserved[64]; } TestIpcEventHandle;
@@ -168,6 +179,64 @@ static void *mock_dlsym(void *handle, const char *sym) {
     return NULL;
 }
 
+static int g_read_eintr_left = 0;
+static int g_write_eintr_left = 0;
+static int g_waitpid_eintr_left = 0;
+static size_t g_read_max_chunk = 0;
+static size_t g_write_max_chunk = 0;
+static int g_read_force_err = 0;
+static int g_write_force_err = 0;
+static int g_read_calls = 0;
+static int g_write_calls = 0;
+static int g_waitpid_calls = 0;
+
+static void reset_io_mocks(void) {
+    g_read_eintr_left = g_write_eintr_left = g_waitpid_eintr_left = 0;
+    g_read_max_chunk = g_write_max_chunk = 0;
+    g_read_force_err = g_write_force_err = 0;
+    g_read_calls = g_write_calls = g_waitpid_calls = 0;
+}
+
+static ssize_t mock_read(int fd, void *buf, size_t count) {
+    g_read_calls++;
+    if (g_read_eintr_left > 0) {
+        g_read_eintr_left--;
+        errno = EINTR;
+        return -1;
+    }
+    if (g_read_force_err) {
+        errno = g_read_force_err;
+        return -1;
+    }
+    if (g_read_max_chunk && count > g_read_max_chunk) count = g_read_max_chunk;
+    return read(fd, buf, count);
+}
+
+static ssize_t mock_write(int fd, const void *buf, size_t count) {
+    g_write_calls++;
+    if (g_write_eintr_left > 0) {
+        g_write_eintr_left--;
+        errno = EINTR;
+        return -1;
+    }
+    if (g_write_force_err) {
+        errno = g_write_force_err;
+        return -1;
+    }
+    if (g_write_max_chunk && count > g_write_max_chunk) count = g_write_max_chunk;
+    return write(fd, buf, count);
+}
+
+static pid_t mock_waitpid(pid_t pid, int *status, int options) {
+    g_waitpid_calls++;
+    if (g_waitpid_eintr_left > 0) {
+        g_waitpid_eintr_left--;
+        errno = EINTR;
+        return -1;
+    }
+    return waitpid(pid, status, options);
+}
+
 #define CHECK_EQ(a, b) do { \
     if ((a) != (b)) { \
         fprintf(stderr, "FAIL %s:%d: %s (%ld) != %s (%ld)\n", \
@@ -260,18 +329,126 @@ int main(void) {
     CHECK_EQ(run_independent_cuda_child("dev:0"), 19);
     CHECK_EQ(g_mem_frees, 1);
 
-    /* 9. read_all/write_all round-trip over pipe */
+    /* 9. read_all/write_all handle forced short chunks, EINTR retries, EOF, and non-EINTR errors */
     int pfd[2];
     CHECK_EQ(pipe(pfd), 0);
     unsigned char out_buf[128], in_buf[128];
     for (int i = 0; i < 128; i++) out_buf[i] = (unsigned char)i;
-    CHECK_EQ(write_all(pfd[1], out_buf, 64), 0);
-    CHECK_EQ(write_all(pfd[1], out_buf + 64, 64), 0);
+
+    reset_io_mocks();
+    g_write_eintr_left = 2;
+    g_write_max_chunk = 17; /* ceil(128 / 17) = 8 writes + 2 EINTR = 10 calls */
+    CHECK_EQ(write_all(pfd[1], out_buf, 128), 0);
+    CHECK_EQ(g_write_calls, 10);
+
+    g_read_eintr_left = 2;
+    g_read_max_chunk = 13; /* ceil(128 / 13) = 10 reads + 2 EINTR = 12 calls */
     CHECK_EQ(read_all(pfd[0], in_buf, 128), 0);
+    CHECK_EQ(g_read_calls, 12);
     CHECK_EQ(memcmp(out_buf, in_buf, 128), 0);
+
+    reset_io_mocks();
+    g_write_force_err = EIO;
+    CHECK_EQ(write_all(pfd[1], out_buf, 16), -1);
+    CHECK_EQ(g_write_calls, 1);
+
+    reset_io_mocks();
+    g_read_force_err = EIO;
+    CHECK_EQ(read_all(pfd[0], in_buf, 16), -1);
+    CHECK_EQ(g_read_calls, 1);
+
+    reset_io_mocks();
     close(pfd[1]);
     CHECK_EQ(read_all(pfd[0], in_buf, 1), -1);
     close(pfd[0]);
+
+    /* 10. waitpid_eintr retries across EINTR and preserves child exit status */
+    reset_io_mocks();
+    g_waitpid_eintr_left = 2;
+    pid_t wp = fork();
+    CHECK_EQ(wp >= 0, 1);
+    if (wp == 0) _exit(42);
+    int wst = 0;
+    CHECK_EQ(waitpid_eintr(wp, &wst), wp);
+    CHECK_EQ(WIFEXITED(wst), 1);
+    CHECK_EQ(WEXITSTATUS(wst), 42);
+    CHECK_EQ(g_waitpid_calls, 3);
+
+    /* 11. Forked IPC + independent children: independent child closes inherited IPC pipe
+     *     fds so closing parent p2c[1] delivers immediate EOF to IPC child without hanging. */
+    reset_io_mocks();
+    reset_state();
+    int p2c[2], c2p[2];
+    CHECK_EQ(pipe(p2c), 0);
+    CHECK_EQ(pipe(c2p), 0);
+    pid_t ipc_pid = fork();
+    CHECK_EQ(ipc_pid >= 0, 1);
+    if (ipc_pid == 0) {
+        close(p2c[1]); close(c2p[0]);
+        unsigned char child_hb[128];
+        uint8_t status = 1;
+        if (read_all(p2c[0], child_hb, 128) == 0) {
+            status = run_ipc_child_cuda("dev:0", child_hb);
+        }
+        (void)write_all(c2p[1], &status, 1);
+        close(p2c[0]); close(c2p[1]);
+        _exit(status);
+    }
+    close(p2c[0]); close(c2p[1]);
+
+    pid_t ind_pid = fork();
+    CHECK_EQ(ind_pid >= 0, 1);
+    if (ind_pid == 0) {
+        close(p2c[1]); close(c2p[0]);
+        int rc = run_independent_cuda_child("dev:0");
+        /* Keep independent child briefly alive while parent closes p2c[1] to prove
+         * closing inherited pipe ends prevents holding IPC child's stdin open. */
+        usleep(50000);
+        _exit(rc);
+    }
+
+    /* Close parent write end without sending handles: IPC child must see EOF immediately. */
+    close(p2c[1]);
+    uint8_t eof_st = 99;
+    CHECK_EQ(read_all(c2p[0], &eof_st, 1), 0);
+    CHECK_EQ(eof_st, 1);
+    close(c2p[0]);
+    int ipc_st = 0, ind_st = 0;
+    CHECK_EQ(waitpid_eintr(ipc_pid, &ipc_st), ipc_pid);
+    CHECK_EQ(WIFEXITED(ipc_st), 1);
+    CHECK_EQ(WEXITSTATUS(ipc_st), eof_st);
+    CHECK_EQ(waitpid_eintr(ind_pid, &ind_st), ind_pid);
+    CHECK_EQ(WIFEXITED(ind_st), 1);
+    CHECK_EQ(WEXITSTATUS(ind_st), 0);
+
+    /* 12. Forked IPC child happy-path round-trip and exit-status match */
+    reset_io_mocks();
+    reset_state();
+    CHECK_EQ(pipe(p2c), 0);
+    CHECK_EQ(pipe(c2p), 0);
+    ipc_pid = fork();
+    CHECK_EQ(ipc_pid >= 0, 1);
+    if (ipc_pid == 0) {
+        close(p2c[1]); close(c2p[0]);
+        unsigned char child_hb[128];
+        uint8_t status = 1;
+        if (read_all(p2c[0], child_hb, 128) == 0) {
+            status = run_ipc_child_cuda("dev:0", child_hb);
+        }
+        (void)write_all(c2p[1], &status, 1);
+        close(p2c[0]); close(c2p[1]);
+        _exit(status);
+    }
+    close(p2c[0]); close(c2p[1]);
+    CHECK_EQ(write_all(p2c[1], hbytes, 128), 0);
+    uint8_t ok_st = 99;
+    CHECK_EQ(read_all(c2p[0], &ok_st, 1), 0);
+    CHECK_EQ(ok_st, 0);
+    close(p2c[1]); close(c2p[0]);
+    ipc_st = 0;
+    CHECK_EQ(waitpid_eintr(ipc_pid, &ipc_st), ipc_pid);
+    CHECK_EQ(WIFEXITED(ipc_st), 1);
+    CHECK_EQ(WEXITSTATUS(ipc_st), ok_st);
 
     printf("ALL_OK\n");
     return 0;
