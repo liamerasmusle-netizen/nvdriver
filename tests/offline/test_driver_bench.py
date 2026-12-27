@@ -1266,7 +1266,8 @@ class LlamaBenchTest(unittest.TestCase):
         cases = (
             ("llama-cli", file_help, frame + "Assistant: answer\n\n", "Assistant: answer", None),
             ("llama-cli", file_help, "Assistant:\nanswer\n\n", "answer", None),
-            ("llama-cli", file_help, frame + "[end of text]\n\n", "[end of text]", None),
+            ("llama-cli", file_help, "Assistant:\nanswer [end of text]\n\n\n", "answer [end of text]", None),
+            ("llama-cli", file_help, frame + "[end of text]\n\n", None, "no greedy output"),
             ("llama-cli", file_help, frame + "\n\n", None, "no greedy output"),
             ("llama-cli", file_help, f"User:\n{llm.PROMPT}\n\n", None, "no assistant turn"),
             ("llama-cli", file_help, None, None, "did not write its output file"),
@@ -1276,8 +1277,8 @@ class LlamaBenchTest(unittest.TestCase):
             ("llama-cli", "--no-conversation", " [end of text]\n\n\n", None, "no greedy output"),
             ("llama-completion", "", "answer [end of text]\n\n\n", "answer", None),
             ("llama-completion", "", "answer [end of text]\n\n", "answer [end of text]", None),
-            ("llama-completion", "", "[end of text]\n\n", "[end of text]", None),
-            ("llama-completion", "", "[end of text] [end of text]\n\n\n", "[end of text]", None),
+            ("llama-completion", "", "[end of text]\n\n", None, "no greedy output"),
+            ("llama-completion", "", "[end of text] [end of text]\n\n\n", None, "no greedy output"),
             ("llama-completion", "", " [end of text]\n\n\n", None, "no greedy output"),
             ("llama-completion", "", "\n\n", None, "no greedy output"),
         )
