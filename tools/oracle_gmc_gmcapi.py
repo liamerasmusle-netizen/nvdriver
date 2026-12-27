@@ -27,6 +27,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,40 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import DEFINES, PRELUDE_SOURCE, makefile_flags, tree_version  # noqa: E402
 from oracle_gmc_static_info import function  # noqa: E402
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(
+    cmd: list[str], *, timeout: int, cwd: Path | None = None, check: bool = False
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        raise
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, cmd, output=stdout, stderr=stderr)
+    return result
 
 ROOT = Path(__file__).resolve().parents[1]
 # the release whose tree is being read (set by main; the generated header names it)
@@ -286,12 +321,15 @@ def run(root: Path) -> str:
         src, exe = Path(tmp) / "gmc_ref.c", Path(tmp) / "gmc_ref"
         src.write_text(harness(root))
         flags = ["-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), "-I", str(rm / "arch/nvalloc/common/inc")]
-        r = subprocess.run(["gcc", *flags, "-include", "stdatomic.h", str(src), "-o", str(exe),
-                            ], cwd=rm, capture_output=True, text=True)
+        r = _run_bounded(
+            ["gcc", *flags, "-include", "stdatomic.h", str(src), "-o", str(exe)],
+            cwd=rm,
+            timeout=COMPILE_TIMEOUT,
+        )
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-8000:])
             raise SystemExit("compile failed")
-        return subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        return _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout
 
 
 def rust_step(step):
