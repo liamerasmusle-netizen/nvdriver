@@ -320,7 +320,7 @@ def walk(raw):
 
 def sizes(original):
     listing = subprocess.run(["nm", "-S", "--defined-only", str(original)], capture_output=True,
-                             text=True, check=True).stdout
+                             text=True, check=True, timeout=60).stdout
     return {fields[3]: int(fields[1], 16) for fields in map(str.split, listing.splitlines())
             if len(fields) == 4}
 
