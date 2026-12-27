@@ -74,11 +74,16 @@ mirror)
 	fi
 
 	base=${TMPDIR:-/tmp}
-	# A space-free TMPDIR that is a symlink into a spaced directory would
-	# still put the mirror on a spaced path; test the resolved value.
+	mkdir -p -- "$base"
+	# Build the mirror under the RESOLVED base. A spaced TMPDIR that
+	# resolves to a plain directory is safe (the mirror lives at the
+	# resolved location); a plain TMPDIR that is a symlink into a spaced
+	# directory is not; and a relative TMPDIR would resolve differently
+	# once kbuild changes directories, so the mirror path is absolute.
 	resolved_base=$(realpath "$base" 2>/dev/null) || resolved_base=$base
 	case $resolved_base in
 	*[[:space:]]*) base=/tmp ;;
+	*) base=$resolved_base ;;
 	esac
 
 	# Stable per-checkout mirror location: the name must not change between
@@ -95,9 +100,12 @@ mirror)
 	# exclusively; whether just created or found, they must then be real
 	# directories owned by the builder with no group/other write bit. The
 	# sticky bit on /tmp stops a non-owner renaming what passed the check.
-	mkdir -p -- "$base"
-	mkdir -- "$parent" 2>/dev/null || :
-	mkdir -- "$dst" 2>/dev/null || :
+	# New directories get an explicit 0700: the umask only clears bits, so
+	# 0700 holds under any umask, while a default mkdir under umask 0002
+	# would create 0775 and the check below would refuse it. Existing
+	# directories keep their mode and are refused, not loosened, when unsafe.
+	mkdir -m 0700 -- "$parent" 2>/dev/null || :
+	mkdir -m 0700 -- "$dst" 2>/dev/null || :
 	for d in "$parent" "$dst"; do
 		if [ ! -d "$d" ] || [ -L "$d" ]; then
 			echo "kbuild_m.sh: $d exists and is not a real directory" >&2
@@ -111,6 +119,20 @@ mirror)
 		fi
 	done
 
+	# Create-then-rename a source link. A plain rm+ln can interleave with a
+	# parallel mirror run (make -j with two goals that expand
+	# NV_RS_KBUILD_M) so that this ln -s follows the other run's fresh
+	# directory link and nests the new link inside the real repo;
+	# rename(2) never follows the destination. The temp name carries the
+	# pid, so two runs never share it, and the rename replaces whatever a
+	# parallel run left at the destination instead of racing it into EEXIST.
+	link_entry() {
+		tmp_link="$2.tmp.$$"
+		rm -f "$tmp_link"
+		ln -s "$1" "$tmp_link"
+		mv -Tf "$tmp_link" "$2"
+	}
+
 	# The repo's src/ next to the mirrored kernel-open (see the header): the
 	# modeset_bridge profile probe walks out of the M root and must find it.
 	# The link target may contain spaces -- only the wildcard pattern, built
@@ -118,19 +140,10 @@ mirror)
 	# follow the link.
 	if [ -d "$src/../src" ]; then
 		linked=$(realpath "$src/../src" 2>/dev/null) || linked="$src/../src"
-		# Recreate only when the link is missing or points elsewhere: unlinking a
-		# healthy link on every run churns it ~11x per build, and two parallel
-		# mirror runs (make -j with two goals that expand NV_RS_KBUILD_M) would
-		# both rm -f and race the second ln -s into EEXIST under set -e.
+		# Recreate only when the link is missing or points elsewhere:
+		# unlinking a healthy link on every run churns it ~11x per build.
 		if [ ! -L "$dst/../src" ] || [ "$(readlink "$dst/../src" 2>/dev/null)" != "$linked" ]; then
-			# Create-then-rename: a plain rm+ln can interleave with a
-			# parallel run so that this ln -s follows the other run's fresh
-			# directory link and nests the new link inside the real repo;
-			# rename(2) never follows the destination.
-			tmp_link="$dst/../src.$$"
-			rm -f "$tmp_link"
-			ln -s "$linked" "$tmp_link"
-			mv -Tf "$tmp_link" "$dst/../src"
+			link_entry "$linked" "$dst/../src"
 		fi
 	fi
 
@@ -162,8 +175,7 @@ mirror)
 				if [ -e "$dst/$name/$sname" ]; then
 					continue
 				fi
-				rm -f "$dst/$name/$sname"
-				ln -s "$sub" "$dst/$name/$sname"
+				link_entry "$sub" "$dst/$name/$sname"
 			done
 			continue
 		fi
@@ -173,8 +185,7 @@ mirror)
 		if [ -e "$dst/$name" ]; then
 			continue
 		fi
-		rm -f "$dst/$name"
-		ln -s "$entry" "$dst/$name"
+		link_entry "$entry" "$dst/$name"
 	done
 
 	printf '%s\n' "$dst"
@@ -191,6 +202,24 @@ sync)
 	# artifacts already live in the real tree). cp --parents keeps any
 	# subdirectory layout (.tmp_versions/ and the like).
 	#
+	# Collision guard: a build can leave a regular file X in the mirror
+	# while a later checkout adds a tracked X at the same relative path.
+	# A plain copy would overwrite the tracked source, the manifest would
+	# record it, and unsync would delete the source. A destination is
+	# safe to overwrite only when it is a symlink or an earlier sync's
+	# output already recorded in the manifest; anything else is refused.
+	collisions=$(cd "$dst" && find . -type f ! -name "$manifest" | sed 's|^\./||' | while IFS= read -r rel; do
+		if [ -e "$real/$rel" ] && [ ! -L "$real/$rel" ] \
+			&& ! grep -Fxq -e "$rel" "$real/$manifest" 2>/dev/null; then
+			printf '%s\n' "$rel"
+		fi
+	done)
+	if [ -n "$collisions" ]; then
+		echo "kbuild_m.sh: mirror artifacts collide with files in $real that no earlier sync recorded:" >&2
+		printf '  %s\n' "$collisions" >&2
+		exit 1
+	fi
+	#
 	# find -exec does not propagate a failed cp as find's exit status (a
 	# batch reports zero even when cp failed), so the copies run under a
 	# shell that collects the statuses: sync fails outright on an incomplete
@@ -200,12 +229,18 @@ sync)
 	# The manifest lives in the real tree, next to the copies it describes:
 	# unsync then cleans the checkout even when the mirror is gone, instead
 	# of depending on a ledger that lives only in the temporary mirror.
-	(cd "$dst" && NV_RS_SYNC_REAL="$real" find . -type f ! -name "$manifest" \
-		-exec sh -c 'rc=0; for f do cp -p --parents "$f" "$NV_RS_SYNC_REAL/" || rc=1; done; exit $rc' _ {} +) || {
-		echo "kbuild_m.sh: failed to copy mirror artifacts into $real" >&2
+	# Each name is recorded before its copy runs, so a sync that fails
+	# mid-way still leaves a ledger covering every file that landed (or
+	# landed only partially) and unsync removes it.
+	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_MANIFEST="$manifest" \
+		find . -type f ! -name "$manifest" \
+		-exec sh -c 'rc=0; for f do
+			printf "%s\n" "${f#./}" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"
+			cp -p --parents "$f" "$NV_RS_SYNC_REAL/" || rc=1
+		done; exit $rc' _ {} +) || {
+		echo "kbuild_m.sh: failed to copy mirror artifacts into $real (the manifest records what landed; unsync removes it)" >&2
 		exit 1
 	}
-	(cd "$dst" && find . -type f ! -name "$manifest" | sed 's|^\./||' >>"$real/$manifest")
 	sort -u -o "$real/$manifest" "$real/$manifest"
 	;;
 

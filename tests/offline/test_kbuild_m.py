@@ -32,9 +32,16 @@ class KbuildMTests(unittest.TestCase):
         self.tmpdir = self.tmp / "tmpdir"
         self.tmpdir.mkdir()
 
-    def run_script(self, *args: str, tmpdir: str | None = None) -> subprocess.CompletedProcess:
+    def run_script(
+        self,
+        *args: str,
+        tmpdir: str | None = None,
+        path: str | None = None,
+    ) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env["TMPDIR"] = tmpdir if tmpdir is not None else str(self.tmpdir)
+        if path is not None:
+            env["PATH"] = path + os.pathsep + env.get("PATH", "")
         return subprocess.run(
             ["sh", str(SCRIPT), *args],
             capture_output=True,
@@ -230,7 +237,11 @@ class KbuildMTests(unittest.TestCase):
 
     def test_sync_fails_when_an_artifact_copy_fails(self):
         # find -exec does not propagate a failed cp; sync must fail on the
-        # incomplete publication and must not record the manifest.
+        # incomplete publication. Every file the failed run recorded (copies
+        # that landed, or landed only partially) must still be removable by
+        # unsync. A PATH-injected cp that performs the copy then reports
+        # failure exercises this as root too, where a read-only directory
+        # would not block the copy.
         repo = self.make_repo(self.tmp, "space repo")
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -239,15 +250,104 @@ class KbuildMTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
 
         (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
-        bridge = real / "uvm_bridge"
-        bridge.chmod(0o555)
-        try:
-            synced = self.run_script("sync", str(mirror), str(real))
-        finally:
-            bridge.chmod(0o755)
+        (mirror / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").write_text("// gen\n")
+
+        shim_dir = self.tmp / "cp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "cp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'"{shutil.which("cp")}" "$@"\n'
+            "rc=$?\n"
+            'for a in "$@"; do\n'
+            "    case $a in\n"
+            "    *nvidia_rs_uvm_bridge.mod.c) rc=1 ;;\n"
+            "    esac\n"
+            "done\n"
+            "exit $rc\n"
+        )
+        shim.chmod(0o755)
+
+        synced = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
         self.assertNotEqual(synced.returncode, 0)
-        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+        manifest = real / ".kbuild-sync-manifest"
+        self.assertTrue(manifest.is_file())
+        recorded = manifest.read_text().split()
+        self.assertIn("uvm_bridge/Module.symvers", recorded)
+        self.assertIn("uvm_bridge/nvidia_rs_uvm_bridge.mod.c", recorded)
+
+        # The failed run's ledger is complete enough to clean up: every
+        # recorded file is removed even though the sync never succeeded.
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
         self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
+        self.assertFalse((real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").exists())
+        self.assertFalse(manifest.exists())
+
+    def test_mirror_succeeds_under_a_permissive_umask(self):
+        # mkdir applies the umask, so under umask 0002 a default mkdir would
+        # create group-writable (0775) mirror directories that the ownership
+        # check then refuses -- every spaced build on such a machine would
+        # stop. New mirror levels are created with an explicit 0700.
+        repo = self.make_repo(self.tmp, "space repo")
+        old = os.umask(0o002)
+        try:
+            result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        finally:
+            os.umask(old)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        self.assertEqual(mirror.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(mirror.stat().st_mode & 0o777, 0o700)
+
+    def test_spaced_tmpdir_resolving_to_a_plain_dir_is_used(self):
+        # A TMPDIR with a space that resolves through a symlink to a plain
+        # directory is safe: the mirror is built under the resolved location,
+        # so the M= path stays space-free without falling back to /tmp.
+        repo = self.make_repo(self.tmp, "space repo")
+        plain_tmp = self.tmp / "plain-tmp"
+        plain_tmp.mkdir()
+        alias_tmp = self.tmp / "spaced alias"
+        alias_tmp.symlink_to(plain_tmp, target_is_directory=True)
+        result = self.run_script("mirror", str(repo / "kernel-open"), tmpdir=str(alias_tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.assertNotIn(" ", str(mirror))
+        self.assertEqual(mirror.parent.parent, plain_tmp)
+        shutil.rmtree(mirror.parent, ignore_errors=True)
+
+    def test_sync_refuses_an_unrecorded_collision_and_keeps_a_recorded_one(self):
+        # A stale mirror artifact at a path a later checkout now tracks must
+        # not overwrite the tracked source: the manifest would record it and
+        # unsync would delete the source. A destination an earlier sync
+        # already recorded is still safe to overwrite.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("mirror artifact\n")
+        (real / "uvm_bridge" / "Module.symvers").write_text("tracked source\n")
+
+        refused = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("collide", refused.stderr)
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "tracked source\n"
+        )
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
+        # Once the manifest records the path as an earlier sync's output,
+        # the same destination is overwritten normally.
+        (real / ".kbuild-sync-manifest").write_text("uvm_bridge/Module.symvers\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "mirror artifact\n"
+        )
 
     def test_mirror_refuses_a_group_or_other_writable_directory(self):
         # The mirror name is predictable, so a foreign account could pre-create
