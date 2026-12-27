@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KBUILD = ROOT / "kernel-open/Kbuild"
 KERNEL = Path(os.environ.get("KERNEL_OUTPUT", os.environ.get(
     "KDIR", f"/lib/modules/{os.uname().release}/build")))
+SUBPROCESS_TIMEOUT = 60
 
 
 class RustKbuildTests(unittest.TestCase):
@@ -44,10 +45,17 @@ class RustKbuildTests(unittest.TestCase):
                 f"#!{sys.executable}\nimport shutil, sys\n"
                 "shutil.copyfile(sys.argv[-2], sys.argv[-1])\nsys.exit(9)\n")
             wrapper.chmod(0o755)
-        subprocess.run(["as", "--64", "-o", self.source], input=(
-            ".text\n.globl probe\n.type probe,@function\n"
-            "probe: jmp __x86_return_thunk\n.size probe,.-probe\n"
-            ".section .debug_info,\"\",@progbits\n.byte 0\n"), text=True, check=True)
+        subprocess.run(
+            ["as", "--64", "-o", self.source],
+            input=(
+                ".text\n.globl probe\n.type probe,@function\n"
+                "probe: jmp __x86_return_thunk\n.size probe,.-probe\n"
+                ".section .debug_info,\"\",@progbits\n.byte 0\n"
+            ),
+            text=True,
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         self.original = self.source.read_bytes()
         self.makefile = self.root / "Makefile"
         self.makefile.write_text(f"""
@@ -81,7 +89,7 @@ FORCE:
             env["PATH"] = str(self.failbin) + os.pathsep + env["PATH"]
         result = subprocess.run(
             ["make", "-rR", "--no-print-directory", "-f", self.makefile, self.output, *args],
-            capture_output=True, text=True,
+            capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
             env=env)
         if not (fail or copy_fail):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -96,7 +104,11 @@ FORCE:
                         path.unlink(missing_ok=True)
                     self.build(f"abi={abi}", f"enabled={enabled}", f"BTF={btf}")
                     self.assertEqual(self.log.exists(), abi != "undefined" and bool(enabled))
-                    sections = subprocess.check_output(["readelf", "-SW", self.output], text=True)
+                    sections = subprocess.check_output(
+                        ["readelf", "-SW", self.output],
+                        text=True,
+                        timeout=SUBPROCESS_TIMEOUT,
+                    )
                     self.assertEqual(".debug_info" in sections, not btf)
 
     def test_objtool_failure_stops_build_and_retries(self):
