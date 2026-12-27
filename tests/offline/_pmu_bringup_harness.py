@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +17,13 @@ HOST_RLIB_DIR = ROOT / "target/host-rlib"
 BUILD_TIMEOUT = 180
 RUN_TIMEOUT = 60
 TERM_GRACE = 2.0
+
+
+class _SigtermInterrupt(BaseException):
+    def __init__(self, signum: int, frame: object) -> None:
+        super().__init__(signum)
+        self.signum = signum
+        self.frame = frame
 
 
 def _wait_leader_without_reap(pid: int, grace: float) -> None:
@@ -64,6 +72,13 @@ def _cleanup_interrupted_build_dirs(cache_root: Path) -> None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        try:
+            fd_stat = os.fstat(fd)
+            path_stat = os.stat(lock_path)
+        except OSError:
+            return
+        if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+            return
         for entry in cache_root.iterdir():
             if entry.name.startswith(".build.") and entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry, ignore_errors=True)
@@ -77,41 +92,73 @@ def _run_bounded(
     cwd: Path | None = None,
     timeout: float,
     capture_stdout: bool = False,
+    on_interrupt: object = None,
 ) -> subprocess.CompletedProcess:
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE if capture_stdout else None,
-        text=capture_stdout,
-        start_new_session=True,
-    )
+    prev_handler = None
+    installed_sigterm = False
+    if (
+        threading.current_thread() is threading.main_thread()
+        and signal.getsignal(signal.SIGTERM) != signal.SIG_IGN
+    ):
+        def _handle_sigterm(signum: int, frame: object) -> None:
+            raise _SigtermInterrupt(signum, frame)
+
+        prev_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    proc = None
+    sigterm_exc: _SigtermInterrupt | None = None
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _stop_group(proc)
-        raise
-    except BaseException:
-        _stop_group(proc)
-        raise
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE if capture_stdout else None,
+            text=capture_stdout,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except _SigtermInterrupt as exc:
+            _stop_group(proc)
+            if callable(on_interrupt):
+                on_interrupt()
+            sigterm_exc = exc
+            stdout, stderr = None, None
+        except BaseException:
+            _stop_group(proc)
+            if callable(on_interrupt):
+                on_interrupt()
+            raise
+    except _SigtermInterrupt as exc:
+        sigterm_exc = exc
+        stdout, stderr = None, None
     finally:
-        if proc.stdout is not None:
+        if proc is not None and proc.stdout is not None:
             proc.stdout.close()
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+    if sigterm_exc is not None:
+        if prev_handler == signal.SIG_DFL:
+            os.kill(os.getpid(), signal.SIGTERM)
+        elif callable(prev_handler):
+            prev_handler(sigterm_exc.signum, sigterm_exc.frame)
+        raise SystemExit(128 + signal.SIGTERM)
+
+    assert proc is not None
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def compile_and_run(source: str, stem: str, *, test_args: tuple[str, ...] = ()) -> None:
-    try:
-        libs = _run_bounded(
-            [sys.executable, "tools/ensure_host_rlibs.py"],
-            cwd=ROOT,
-            timeout=BUILD_TIMEOUT,
-            capture_stdout=True,
-        ).stdout.strip()
-    except subprocess.TimeoutExpired:
-        _cleanup_interrupted_build_dirs(HOST_RLIB_DIR)
-        raise
+    libs = _run_bounded(
+        [sys.executable, "tools/ensure_host_rlibs.py"],
+        cwd=ROOT,
+        timeout=BUILD_TIMEOUT,
+        capture_stdout=True,
+        on_interrupt=lambda: _cleanup_interrupted_build_dirs(HOST_RLIB_DIR),
+    ).stdout.strip()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"{stem}.rs"
         path.write_text(source, encoding="utf-8")
