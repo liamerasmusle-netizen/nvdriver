@@ -296,6 +296,7 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytes, CUstream s) {
 }
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream s) {
     (void)s;
+    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_pool_frees++;
     if (g_stream1_synced) g_sync1_before_pool_free = 1;
     free((void *)(uintptr_t)dptr);
@@ -315,7 +316,14 @@ CUresult cuStreamDestroy_v2(CUstream s) {
     return 0;
 }
 CUresult cuStreamSynchronize(CUstream s) {
-    if (s == (CUstream)(uintptr_t)0x402) g_stream1_synced = 1;
+    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
+    if (s == (CUstream)(uintptr_t)0x402) {
+        static int s1_calls = 0;
+        s1_calls++;
+        int fail = env_int("FAIL_STREAM1_SYNC_ONCE");
+        if (fail && s1_calls == 1) return fail;
+        g_stream1_synced = 1;
+    }
     return 0;
 }
 CUresult cuStreamWaitEvent(CUstream s, CUevent ev, unsigned int flags) {
@@ -527,6 +535,19 @@ class CudaVmmP2pParityTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertFalse(report["pool_p2p_ok"])
         self.assertEqual(report["pool_rcs"]["teardown"], 0)
+        c = self._counters(res.stderr)
+        self.assertEqual(c["pool_allocs"], 1)
+        self.assertEqual(c["pool_frees"], 1)
+        self.assertEqual(c["sync1_before_free"], 1)
+        self.assertEqual(c["bad_after_ctx"], 0)
+        self.assertEqual(c["ctx_destroys"], 2)
+
+    def test_pool_transient_stream1_sync_error_preserved_across_retry(self):
+        res, report = self._run_probe({"FAIL_EV1_RECORD": "700", "FAIL_STREAM1_SYNC_ONCE": "719"})
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["pool_p2p_ok"])
+        self.assertEqual(report["pool_rcs"]["sync1"], 719)
         c = self._counters(res.stderr)
         self.assertEqual(c["pool_allocs"], 1)
         self.assertEqual(c["pool_frees"], 1)

@@ -630,11 +630,16 @@ int main(int argc, char **argv) {
                     gpu1_launched = (rc_pool_launch1 == 0);
                     CUresult rc_ev1 = gpu1_launched ? p_cuEventRecord(ev1, stream1) : -1;
 
+                    int sync1_attempted = 0;
+                    CUresult rc_pool_sync1_first_err = 0;
+
                     /* If GPU1 launched work but ev1 recording failed, drain stream1 on ctx1
                      * before queuing cuMemFreeAsync(d_pool, stream0). */
                     if (gpu1_launched && rc_ev1 != 0) {
-                        rc_pool_sync1 = p_cuStreamSynchronize(stream1);
-                        if (rc_pool_sync1 == 0) stream1_synced = 1;
+                        sync1_attempted = 1;
+                        CUresult s1_rc = p_cuStreamSynchronize(stream1);
+                        if (s1_rc == 0) stream1_synced = 1;
+                        else record_first_rc(&rc_pool_sync1_first_err, s1_rc);
                     }
 
                     uint32_t *h_out = (uint32_t *)malloc(pool_bytes);
@@ -645,11 +650,13 @@ int main(int argc, char **argv) {
                         rc_wait1 = p_cuStreamWaitEvent(stream0, ev1, 0);
                     }
                     if (gpu1_launched && !stream1_synced && (rc_ev1 != 0 || rc_wait1 != 0)) {
-                        rc_pool_sync1 = p_cuCtxSetCurrent(ctx1);
-                        if (rc_pool_sync1 == 0) {
-                            rc_pool_sync1 = p_cuStreamSynchronize(stream1);
-                            if (rc_pool_sync1 == 0) stream1_synced = 1;
+                        sync1_attempted = 1;
+                        CUresult s1_rc = p_cuCtxSetCurrent(ctx1);
+                        if (s1_rc == 0) {
+                            s1_rc = p_cuStreamSynchronize(stream1);
                         }
+                        if (s1_rc == 0) stream1_synced = 1;
+                        else record_first_rc(&rc_pool_sync1_first_err, s1_rc);
                         if (stream1_synced) {
                             rc_ctx0 = p_cuCtxSetCurrent(ctx0);
                         }
@@ -666,11 +673,16 @@ int main(int argc, char **argv) {
                         rc_pool_sync0 = p_cuStreamSynchronize(stream0);
                     }
                     if (!stream1_synced) {
-                        rc_pool_sync1 = p_cuCtxSetCurrent(ctx1);
-                        if (rc_pool_sync1 == 0) {
-                            rc_pool_sync1 = p_cuStreamSynchronize(stream1);
-                            if (rc_pool_sync1 == 0) stream1_synced = 1;
+                        sync1_attempted = 1;
+                        CUresult s1_rc = p_cuCtxSetCurrent(ctx1);
+                        if (s1_rc == 0) {
+                            s1_rc = p_cuStreamSynchronize(stream1);
                         }
+                        if (s1_rc == 0) stream1_synced = 1;
+                        else record_first_rc(&rc_pool_sync1_first_err, s1_rc);
+                    }
+                    if (sync1_attempted) {
+                        rc_pool_sync1 = rc_pool_sync1_first_err;
                     }
 
                     if (h_out && h_exp &&
