@@ -35,7 +35,7 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
         timeout: float = 60,
         cleanup_shm: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -43,31 +43,30 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
             env=env,
             cwd=cwd,
             start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except BaseException:
+        ) as proc:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            if proc.poll() is None:
-                proc.communicate()
-            if cleanup_shm:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:
                 try:
-                    Path(f"/dev/shm/p4-preflight-{proc.pid}").unlink(missing_ok=True)
-                except OSError:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
                     pass
-            raise
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                if cleanup_shm:
+                    try:
+                        Path(f"/dev/shm/p4-preflight-{proc.pid}").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
     def _write_stub_compiler(
         self, path: Path, log_path: Path, *, fail_on: str | None = None
