@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+RUSTC_VERSION_TIMEOUT = 30
+RUSTC_BUILD_TIMEOUT = 300
 RECEIPT_VERSION = 4
 COMMON_FLAGS = (
     "--edition=2024",
@@ -428,6 +431,35 @@ def publish_latest_pointer(cache_root: Path, dir_name: str) -> None:
         raise
 
 
+def _run_rustc(cmd: list[str], *, cwd: Path, timeout: int = RUSTC_BUILD_TIMEOUT) -> None:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=sys.stderr,
+        start_new_session=True,
+    )
+    try:
+        rc = proc.wait(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.wait()
+        raise
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
 def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
     flags = list(COMMON_FLAGS)
     for attempt in range(2):
@@ -447,7 +479,7 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
             abi_dep = tmp_dir / "libnv_rs_abi.d"
             core_dep = tmp_dir / "libnv_rs_core.d"
 
-            subprocess.run(
+            _run_rustc(
                 [
                     str(rustc),
                     *flags,
@@ -460,10 +492,8 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     str(abi_rlib),
                 ],
                 cwd=ROOT,
-                stdout=sys.stderr,
-                check=True,
             )
-            subprocess.run(
+            _run_rustc(
                 [
                     str(rustc),
                     *flags,
@@ -478,8 +508,6 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     str(core_rlib),
                 ],
                 cwd=ROOT,
-                stdout=sys.stderr,
-                check=True,
             )
 
             abi_deps, abi_env = parse_dep_info(abi_dep)
@@ -640,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rustc = resolve_rustc(args.rustc)
     rustc_version = subprocess.check_output(
-        [str(rustc), "-vV"], cwd=ROOT, text=True
+        [str(rustc), "-vV"], cwd=ROOT, text=True, timeout=RUSTC_VERSION_TIMEOUT
     ).strip()
     flags = list(COMMON_FLAGS)
     out_dir = args.out_dir.resolve()
