@@ -29,6 +29,8 @@ from gmc_facts import checkout_release  # noqa: E402
 
 HEADERS = ["uvm_linux_ioctl.h", "uvm_ioctl.h"]
 TYPEDEF = re.compile(r"\}\s*(UVM_\w+_PARAMS)\s*;")
+TOOL_TIMEOUT = 120
+PROBE_TIMEOUT = 30
 
 
 def collect(root: Path, tmp: Path, tag: str):
@@ -39,8 +41,20 @@ def collect(root: Path, tmp: Path, tag: str):
     hdr = tmp / f"uvm-{tag}-h.c"
     hdr.write_text("\n".join(head) + "\n")
     # what the Linux build sees: macros (-dM) and typedefs after preprocessing (WIN32-only ones drop out)
-    macros = subprocess.run(["gcc", *flags, "-E", "-dM", str(hdr)], capture_output=True, text=True, check=True).stdout
-    pre = subprocess.run(["gcc", *flags, "-E", "-P", str(hdr)], capture_output=True, text=True, check=True).stdout
+    macros = subprocess.run(
+        ["gcc", *flags, "-E", "-dM", str(hdr)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=TOOL_TIMEOUT,
+    ).stdout
+    pre = subprocess.run(
+        ["gcc", *flags, "-E", "-P", str(hdr)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=TOOL_TIMEOUT,
+    ).stdout
     # what the Linux build defines, with each macro's replacement text as the preprocessor sees it
     declared = {m.group(1): m.group(2).strip()
                 for m in re.finditer(r"^#define\s+(UVM_\w+)(?:\s+(.*))?$", macros, re.M)
@@ -65,12 +79,26 @@ def collect(root: Path, tmp: Path, tag: str):
         lines.append(f'    printf("{name} %llu\\n", (unsigned long long)({name}));')
     lines.append("    return 0; }")
     src.write_text("\n".join(lines) + "\n")
-    r = subprocess.run(["gcc", *flags, "-g", "-O0", str(src), "-o", str(exe)], capture_output=True, text=True)
+    r = subprocess.run(
+        ["gcc", *flags, "-g", "-O0", str(src), "-o", str(exe)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_TIMEOUT,
+    )
     if r.returncode != 0:
         sys.stderr.write(r.stderr[-4000:])
         raise SystemExit(f"probe build failed for {tag}")
-    numbers = dict(line.split(" ", 1) for line in
-                   subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines())
+    numbers = dict(
+        line.split(" ", 1)
+        for line in subprocess.run(
+            [str(exe)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PROBE_TIMEOUT,
+        ).stdout.splitlines()
+    )
     # one number, one command: two names on one number leave the command unidentified
     by_number = {}
     for name, number in numbers.items():
@@ -80,7 +108,13 @@ def collect(root: Path, tmp: Path, tag: str):
     cmd = ["gdb", "-batch", "-nx"]
     for t in types:
         cmd += ["-ex", f"echo @@{t}\\n", "-ex", f"ptype /o {t}"]
-    r = subprocess.run(cmd + [str(exe)], capture_output=True, text=True)
+    r = subprocess.run(
+        cmd + [str(exe)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_TIMEOUT,
+    )
     layouts = {}
     for chunk in r.stdout.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
