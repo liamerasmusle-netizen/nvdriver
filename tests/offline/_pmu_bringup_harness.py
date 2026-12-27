@@ -8,11 +8,16 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BRINGUP_RS = ROOT / "src/nvidia/kernel/pmu_bringup.rs"
+BUILD_TIMEOUT = 180
+RUN_TIMEOUT = 60
 
 
 def compile_and_run(source: str, stem: str, *, test_args: tuple[str, ...] = ()) -> None:
     libs = subprocess.check_output(
-        [sys.executable, "tools/ensure_host_rlibs.py"], cwd=ROOT, text=True
+        [sys.executable, "tools/ensure_host_rlibs.py"],
+        cwd=ROOT,
+        text=True,
+        timeout=BUILD_TIMEOUT,
     ).strip()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"{stem}.rs"
@@ -22,5 +27,5 @@ def compile_and_run(source: str, stem: str, *, test_args: tuple[str, ...] = ()) 
             os.environ.get("RUSTC", "rustc"), "--edition=2024", "--test", "-Dwarnings",
             "-L", f"dependency={libs}", "--extern", f"nv_rs_abi={libs}/libnv_rs_abi.rlib",
             "--extern", f"nv_rs_core={libs}/libnv_rs_core.rlib", path, "-o", runner,
-        ], cwd=ROOT, check=True)
-        subprocess.run([runner, *test_args], check=True)
+        ], cwd=ROOT, check=True, timeout=BUILD_TIMEOUT)
+        subprocess.run([runner, *test_args], check=True, timeout=RUN_TIMEOUT)
