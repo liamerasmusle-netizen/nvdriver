@@ -25,23 +25,22 @@ def _terminate_process_group(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    if proc.poll() is None:
-        proc.communicate()
+    proc.wait()
 
 
 def run_in_process_group(cmd, *, timeout=COMPILE_TIMEOUT, cwd=None, stdout=None, stderr=None):
     """Run a subprocess in its own process group and kill the group on timeout or interrupt."""
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         cmd,
         cwd=cwd,
         stdout=stdout,
         stderr=stderr,
         start_new_session=True,
-    )
-    try:
-        proc.communicate(timeout=timeout)
-    except BaseException:
-        _terminate_process_group(proc)
-        raise
-    if proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    ) as proc:
+        try:
+            proc.communicate(timeout=timeout)
+        except BaseException:
+            _terminate_process_group(proc)
+            raise
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
