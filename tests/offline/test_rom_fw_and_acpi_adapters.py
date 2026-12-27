@@ -157,13 +157,31 @@ int set_memory_wb(unsigned long addr, int numpages);
 #define MOCK_ASM_PGTABLE_H
 #include <linux/types.h>
 #define _PAGE_PRESENT 0x1UL
-#define _PAGE_CACHE_MODE_WB 0x0UL
-#define _PAGE_CACHE_MODE_UC_MINUS 0x10UL
-#define _PAGE_CACHE_MASK 0x18UL
+#define _PAGE_PWT 0x8UL
+#define _PAGE_PCD 0x10UL
+#define _PAGE_PAT 0x80UL
+#define _PAGE_PSE 0x80UL
+#define _PAGE_PAT_LARGE 0x1000UL
+#define _PAGE_CACHE_MASK (_PAGE_PWT | _PAGE_PCD | _PAGE_PAT)
+#define _PAGE_CACHE_MODE_WB 0u
+#define _PAGE_CACHE_MODE_UC_MINUS 2u
 #define PG_LEVEL_4K 1u
 #define PG_LEVEL_2M 2u
-static inline unsigned long cachemode2protval(unsigned long mode) { return mode; }
-static inline pteval_t protval_large_2_4k(pteval_t val) { return val & ~0x80UL; }
+static inline unsigned long cachemode2protval(unsigned long mode)
+{
+    if (mode == _PAGE_CACHE_MODE_WB)
+        return 0UL;
+    if (mode == _PAGE_CACHE_MODE_UC_MINUS)
+        return _PAGE_PCD;
+    return _PAGE_PWT | _PAGE_PCD | _PAGE_PAT;
+}
+static inline pteval_t protval_large_2_4k(pteval_t val)
+{
+    pteval_t out = val & ~(_PAGE_PSE | _PAGE_PAT_LARGE);
+    if (val & _PAGE_PAT_LARGE)
+        out |= _PAGE_PAT;
+    return out;
+}
 pte_t *lookup_address(unsigned long address, unsigned int *level);
 #endif
 """,
@@ -335,6 +353,8 @@ void kfree(const void *ptr)
     free((void *)ptr);
 }
 
+static pteval_t mock_extra_pte_bits = 0;
+
 struct page *alloc_pages(gfp_t gfp, unsigned int order)
 {
     size_t pages = 1UL << order;
@@ -351,7 +371,9 @@ struct page *alloc_pages(gfp_t gfp, unsigned int order)
         mock_page_slots[i].pfn = 0x1000UL + i;
         mock_page_slots[i].vaddr = (u8 *)buf + i * PAGE_SIZE;
         mock_page_slots[i].order = order;
-        mock_ptes[i].pte = _PAGE_PRESENT | _PAGE_CACHE_MODE_WB;
+        mock_ptes[i].pte = _PAGE_PRESENT | cachemode2protval(_PAGE_CACHE_MODE_WB) |
+                           (mock_pte_level > PG_LEVEL_4K ? _PAGE_PSE : 0UL) |
+                           mock_extra_pte_bits;
     }
     mock_live_pages++;
     return &mock_page_slots[0];
@@ -394,24 +416,34 @@ struct page *virt_to_page(const void *addr)
 
 int set_memory_uc(unsigned long addr, int numpages)
 {
+    pteval_t mask = (mock_pte_level > PG_LEVEL_4K)
+        ? (_PAGE_PWT | _PAGE_PCD | _PAGE_PAT_LARGE)
+        : _PAGE_CACHE_MASK;
     (void)addr;
     mock_set_uc_calls++;
     if (mock_set_uc_rc)
         return mock_set_uc_rc;
     for (int i = 0; i < numpages && (size_t)i < mock_backing_pages; i++) {
-        mock_ptes[i].pte = (mock_ptes[i].pte & ~_PAGE_CACHE_MASK) | _PAGE_CACHE_MODE_UC_MINUS;
+        mock_ptes[i].pte = (mock_ptes[i].pte & ~mask) | cachemode2protval(_PAGE_CACHE_MODE_UC_MINUS);
+        if (mock_pte_level > PG_LEVEL_4K)
+            mock_ptes[i].pte |= _PAGE_PSE;
     }
     return 0;
 }
 
 int set_memory_wb(unsigned long addr, int numpages)
 {
+    pteval_t mask = (mock_pte_level > PG_LEVEL_4K)
+        ? (_PAGE_PWT | _PAGE_PCD | _PAGE_PAT_LARGE)
+        : _PAGE_CACHE_MASK;
     (void)addr;
     mock_set_wb_calls++;
     if (mock_set_wb_rc)
         return mock_set_wb_rc;
     for (int i = 0; i < numpages && (size_t)i < mock_backing_pages; i++) {
-        mock_ptes[i].pte = (mock_ptes[i].pte & ~_PAGE_CACHE_MASK) | _PAGE_CACHE_MODE_WB;
+        mock_ptes[i].pte = (mock_ptes[i].pte & ~mask) | cachemode2protval(_PAGE_CACHE_MODE_WB);
+        if (mock_pte_level > PG_LEVEL_4K)
+            mock_ptes[i].pte |= _PAGE_PSE;
     }
     return 0;
 }
@@ -683,6 +715,15 @@ static void test_allocate_error_paths(void)
     mock_lookup_null = false;
     assert(nv_rs_rom_fw_free(ctx, tok) == 0);
     assert(mock_set_wb_calls >= 1 && mock_live_pages == 0);
+
+    /* 2M large-page PTE with _PAGE_PAT_LARGE maps to 4K _PAGE_PAT and fails WB verify */
+    mock_pte_level = PG_LEVEL_2M;
+    mock_extra_pte_bits = _PAGE_PAT_LARGE;
+    assert(nv_rs_rom_fw_allocate(ctx, tok) == -EIO);
+    mock_extra_pte_bits = 0;
+    assert(nv_rs_rom_fw_free(ctx, tok) == 0);
+    assert(mock_live_pages == 0);
+    mock_pte_level = PG_LEVEL_4K;
 #endif
 
     assert(nv_rs_rom_fw_destroy(ctx, tok) == 0);
@@ -850,6 +891,14 @@ int main(void)
     pci.dev.acpi_handle = (void *)0x1234;
 
     /* Atomic/IRQ context -> 0x56 */
+    mock_in_irq = true;
+    assert(nv_rs_rom_acpi_read(&pci, 0, 16, dst, &st) == 0 && st == 0x56u && pci.refcount == 0);
+    mock_in_irq = false;
+
+    mock_irqs_off = true;
+    assert(nv_rs_rom_acpi_read(&pci, 0, 16, dst, &st) == 0 && st == 0x56u && pci.refcount == 0);
+    mock_irqs_off = false;
+
     mock_in_atomic = true;
     assert(nv_rs_rom_acpi_read(&pci, 0, 16, dst, &st) == 0 && st == 0x56u && pci.refcount == 0);
     mock_in_atomic = false;
