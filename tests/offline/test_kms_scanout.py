@@ -6,8 +6,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -292,8 +294,14 @@ int __wrap_munmap(void *addr, size_t len) {
     return 0;
 }
 
+extern int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout);
 int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
-    (void)fds; (void)nfds; (void)timeout;
+    (void)fds; (void)nfds;
+    if (env_int("BLOCK_POLL")) {
+        fprintf(stderr, "POLL_BLOCKING\n");
+        fflush(stderr);
+        return __real_poll(NULL, 0, timeout);
+    }
     return 1;
 }
 
@@ -653,6 +661,35 @@ class KmsScanoutTests(unittest.TestCase):
         self.assertEqual(res.returncode, 6)
         self.assertIn("TEARDOWN failed connector=DP-1", res.stdout)
         c = self._counters(res.stderr)
+        self.assertEqual(c["dumb_d"], 2)
+        self.assertEqual(c["fb_rm"], 2)
+        self.assertEqual(c["munmap"], 2)
+        self.assertEqual(c["blob_d"], 1)
+
+    def test_sigterm_during_poll_exits_7_and_tears_down_cleanly(self) -> None:
+        env = dict(os.environ)
+        env["BLOCK_POLL"] = "1"
+        with subprocess.Popen(
+            [str(self.exe), "--card", "/dev/dri/card0", "--frames", "3", "--hold-ms", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        ) as proc:
+            assert proc.stderr is not None
+            ready = proc.stderr.readline()
+            self.assertEqual(ready.strip(), "POLL_BLOCKING")
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr_rest = proc.communicate(timeout=5)
+            elapsed = time.monotonic() - t0
+            rc = proc.returncode
+        self.assertLess(elapsed, 1.5, f"SIGTERM did not interrupt poll promptly ({elapsed:.2f}s)")
+        self.assertEqual(rc, 7, stdout + stderr_rest)
+        self.assertIn("RESULT fail reason=interrupted after 0 flips", stdout)
+        self.assertIn("TEARDOWN accepted connector=DP-1", stdout)
+        c = self._counters(stderr_rest)
         self.assertEqual(c["dumb_d"], 2)
         self.assertEqual(c["fb_rm"], 2)
         self.assertEqual(c["munmap"], 2)
