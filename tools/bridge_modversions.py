@@ -262,4 +262,4 @@ def read_extended_modversions(path: Path) -> dict[str, str] | None:
         raise ValueError(f"{invalid}: mismatched or duplicate symbol entries")
     crc_format = "<I" if encoding == b"\x01" else ">I"
     return {symbol: f"0x{crc:08x}"
-            for symbol, (crc,) in zip(symbols, struct.iter_unpack(crc_format, crcs), strict=True)}
+            for symbol, (crc,) in zip(symbols, struct.iter_unpack(crc_format, crcs))}
