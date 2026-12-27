@@ -36,12 +36,17 @@ class KbuildMTests(unittest.TestCase):
         # environment) so mirrors land where the test can clean them up.
         self.tmpdir = self.tmp / "tmpdir"
         self.tmpdir.mkdir()
+        # Under a permissive inherited umask (0002) mkdir yields 0775, which
+        # the script's base checks refuse as group-writable; 0700 holds under
+        # any umask so the mirrors the tests assert on land here.
+        self.tmpdir.chmod(0o700)
 
     def run_script(
         self,
         *args: str,
         tmpdir: str | None = None,
         path: str | None = None,
+        cwd: str | None = None,
     ) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env["TMPDIR"] = tmpdir if tmpdir is not None else str(self.tmpdir)
@@ -52,6 +57,7 @@ class KbuildMTests(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
+            cwd=cwd,
             timeout=60,
         )
 
@@ -603,6 +609,114 @@ class KbuildMTests(unittest.TestCase):
         self.assertIn("no longer matches", unsynced.stderr)
         self.assertEqual(artifact.read_text(), "user-authored replacement\n")
         self.assertFalse((real / ".kbuild-sync-manifest").exists())
+        # The verdict is persisted beside the real tree, not only in the
+        # per-run keep list.
+        self.assertTrue((real / ".kbuild-unsync-keep").is_file())
+
+        # A second cleanup has no manifest left to classify anything: only
+        # the persisted exclusion stands between the sweep and the user's
+        # replacement, which the refreshed mirror links again.
+        unsynced_again = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced_again.returncode, 0, unsynced_again.stderr)
+        self.assertEqual(artifact.read_text(), "user-authored replacement\n")
+
+    def test_unsync_stops_when_the_keep_list_cannot_be_created(self):
+        # An exhausted tmp base can make mktemp fail: cleanup must stop
+        # before removing the manifest, not sweep the replacements with no
+        # keep list to spare them.
+        repo = self.make_repo(self.tmp, "space repo")
+        real = repo / "kernel-open"
+        artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
+        artifact.write_text("user-authored replacement\n")
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
+        )
+
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        shim_dir = self.tmp / "mktemp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "mktemp"
+        shim.write_text("#!/bin/sh\nexit 1\n")
+        shim.chmod(0o755)
+
+        failed = self.run_script("unsync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(artifact.read_text(), "user-authored replacement\n")
+        self.assertTrue((real / ".kbuild-sync-manifest").is_file())
+
+    def test_sync_refuses_to_publish_through_a_redirected_directory(self):
+        # The staged copy and its rename follow the destination's parent
+        # directory: a checkout whose output directory is a symlink out of
+        # the tree must not become a publication channel into storage the
+        # checkout does not own.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("artifact\n")
+        outside = self.tmp / "redirected"
+        outside.mkdir()
+        shutil.rmtree(real / "uvm_bridge")
+        (real / "uvm_bridge").symlink_to(outside)
+
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertIn("outside the real tree", synced.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_sync_removes_a_staged_copy_when_a_signal_interrupts_it(self):
+        # A signal that terminates the copying shell mid-batch would
+        # otherwise strand the staged file in the real tree; neither a
+        # later sync nor unsync removes a leftover staged name. The cp shim
+        # creates the staged file and terminates the parent shell with
+        # SIGTERM before reporting success.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("artifact\n")
+
+        shim_dir = self.tmp / "cp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "cp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'touch "$4"\n'
+            'kill -TERM "$PPID"\n'
+            "exit 0\n"
+        )
+        shim.chmod(0o755)
+
+        synced = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(synced.returncode, 0)
+        leftovers = list(real.rglob("*.tmp.*"))
+        self.assertEqual(leftovers, [], f"stranded staged copies: {leftovers}")
+
+    def test_mirror_accepts_a_relative_spaced_src(self):
+        # The entry links resolve from the mirror's location, not the
+        # caller's cwd: a relative src must be anchored before the links
+        # are built or every target dangles inside the mirror.
+        self.make_repo(self.tmp, "space repo")
+        result = self.run_script(
+            "mirror", "space repo/kernel-open", "uvm_bridge", cwd=str(self.tmp)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        link = mirror / "Kbuild"
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(link.exists(), "link target dangles inside the mirror")
+        self.assertEqual(link.read_text(), "obj-m += nvidia/\n")
 
     def test_unsync_sweeps_real_outputs_behind_root_symlinks(self):
         # A checkout built before it moved to a spaced path has root-level

@@ -50,6 +50,47 @@ set -eu
 mode=${1:-}
 manifest=.kbuild-sync-manifest
 
+uid=$(id -u 2>/dev/null || echo 0)
+
+# Echo a base directory safe for this builder's temporary files (mirrors and
+# keep lists). Two attacks share one shape: in a group/other-writable
+# directory WITHOUT the sticky bit, another local account can rename a file
+# (or the base itself) after a check passes and plant its own at the path the
+# builder then reopens. Ownership alone opens the same hole: an account always
+# has write access to the directories it owns, whatever their mode or sticky
+# bit, so an ancestor owned by anyone other than the builder or root can
+# rename the base too -- the sticky bit only shields the entries of a
+# directory the builder or root owns. Only the builder or root may own the
+# chain; a group/other-writable, non-sticky directory is unsafe at any owner.
+# An unsafe chain falls back to /tmp, world-writable but sticky.
+#
+# The base is resolved first: a spaced TMPDIR that resolves to a plain
+# directory is safe (the files live at the resolved location); a plain TMPDIR
+# that is a symlink into a spaced directory is not; and a relative TMPDIR
+# would resolve differently once kbuild changes directories, so the result is
+# absolute and space-free.
+safe_tmp_base() {
+	b=${TMPDIR:-/tmp}
+	mkdir -p -- "$b"
+	resolved=$(realpath "$b" 2>/dev/null) || resolved=$b
+	case $resolved in
+	*[[:space:]]*) b=/tmp ;;
+	*) b=$resolved ;;
+	esac
+	d=$b
+	while :; do
+		if [ -n "$(find "$d" -maxdepth 0 \( -perm -g+w -o -perm -o+w \) ! -perm -1000 2>/dev/null)" ] \
+			|| [ -z "$(find "$d" -maxdepth 0 \( -uid "$uid" -o -uid 0 \) 2>/dev/null)" ]; then
+			b=/tmp
+			break
+		fi
+		[ "$d" = / ] && break
+		d=${d%/*}
+		[ -n "$d" ] || d=/
+	done
+	printf '%s\n' "$b"
+}
+
 case $mode in
 mirror)
 	src=$2
@@ -73,44 +114,22 @@ mirror)
 		exit 0
 	fi
 
-	base=${TMPDIR:-/tmp}
-	mkdir -p -- "$base"
-	# Build the mirror under the RESOLVED base. A spaced TMPDIR that
-	# resolves to a plain directory is safe (the mirror lives at the
-	# resolved location); a plain TMPDIR that is a symlink into a spaced
-	# directory is not; and a relative TMPDIR would resolve differently
-	# once kbuild changes directories, so the mirror path is absolute.
-	resolved_base=$(realpath "$base" 2>/dev/null) || resolved_base=$base
-	case $resolved_base in
-	*[[:space:]]*) base=/tmp ;;
-	*) base=$resolved_base ;;
+	# The entry links point at $src and resolve from the mirror's location,
+	# not the caller's cwd: a relative src would create links like
+	# Kbuild -> my repo/kernel-open/Kbuild that dangle inside the mirror.
+	# Anchor src so every link target is absolute; the mirror name below is
+	# derived from the anchored path, so it stays stable across runs.
+	case $src in
+	/*) ;;
+	*)
+		anchored=$(CDPATH= cd -- "$(dirname -- "$src")" 2>/dev/null && pwd) || anchored=
+		if [ -n "$anchored" ]; then
+			src="$anchored/${src##*/}"
+		fi
+		;;
 	esac
 
-	uid=$(id -u 2>/dev/null || echo 0)
-
-	# The base and its ancestors need the same protection as the directories
-	# below them: in a group/other-writable directory WITHOUT the sticky bit,
-	# another local account can rename $parent (or the base itself) after the
-	# ownership checks below pass and plant its own kernel-open for kbuild to
-	# read as the builder. Ownership alone opens the same hole: an account
-	# always has write access to the directories it owns, whatever their mode
-	# or sticky bit, so an ancestor owned by anyone other than the builder or
-	# root can rename $parent too -- the sticky bit only shields the entries
-	# of a directory the builder or root owns. Only the builder or root may
-	# own the chain; a group/other-writable, non-sticky directory is unsafe
-	# at any owner. An unsafe chain falls back to /tmp, exactly like a spaced
-	# one.
-	d=$base
-	while :; do
-		if [ -n "$(find "$d" -maxdepth 0 \( -perm -g+w -o -perm -o+w \) ! -perm -1000 2>/dev/null)" ] \
-			|| [ -z "$(find "$d" -maxdepth 0 \( -uid "$uid" -o -uid 0 \) 2>/dev/null)" ]; then
-			base=/tmp
-			break
-		fi
-		[ "$d" = / ] && break
-		d=${d%/*}
-		[ -n "$d" ] || d=/
-	done
+	base=$(safe_tmp_base)
 
 	# Stable per-checkout mirror location: the name must not change between
 	# runs or kbuild's .cmd dependency state would be invalidated every build.
@@ -222,6 +241,7 @@ sync)
 	if [ "$dst" = "$real" ]; then
 		exit 0
 	fi
+	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
 	# Regular files in the mirror are build artifacts: sources are symlinks,
 	# and find does not follow the symlinked object directories (their
 	# artifacts already live in the real tree). cp --parents keeps any
@@ -280,15 +300,37 @@ sync)
 	# then never runs, and an empty sync must still leave the ledger
 	# present. touch never truncates the previous run's entries.
 	touch "$real/$manifest"
-	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_MANIFEST="$manifest" \
+	# The staged copy and its rename follow the destination's parent
+	# directory: a checkout whose output directory is a symlink out of the
+	# tree would otherwise publish artifacts into storage the checkout does
+	# not own, so a destination parent is only used while it resolves
+	# inside the real tree (the same rule the clean sweep applies to the
+	# mirror's links, in the other direction).
+	#
+	# A signal that lands mid-copy would strand the staged file in the real
+	# tree -- neither a later sync nor unsync removes a leftover staged
+	# name -- so the trap removes it and fails the batch. SIGKILL cannot be
+	# trapped; such a leftover is inert and carries no ownership.
+	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_REAL_DIR="$real_dir" NV_RS_SYNC_MANIFEST="$manifest" \
 		find . -type f ! -name "$manifest" \
-		-exec sh -c 'rc=0; for f do
+		-exec sh -c 'tmp=
+			trap "rm -f -- \"\$tmp\" 2>/dev/null; exit 1" HUP INT TERM
+			rc=0; for f do
 			rel=${f#./}
 			out=$(cksum <"$f" 2>/dev/null) || out=
 			if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
 				d=${rel%/*}
 				[ "$d" = "$rel" ] && d=.
 				mkdir -p -- "$NV_RS_SYNC_REAL/$d" || rc=1
+				dp=$(readlink -f -- "$NV_RS_SYNC_REAL/$d" 2>/dev/null) || dp=
+				case $dp in
+				"$NV_RS_SYNC_REAL_DIR"|"$NV_RS_SYNC_REAL_DIR"/*) ;;
+				*)
+					echo "kbuild_m.sh: $NV_RS_SYNC_REAL/$d resolves outside the real tree; not publishing $rel" >&2
+					rc=1
+					continue
+					;;
+				esac
 				tmp="$NV_RS_SYNC_REAL/$rel.tmp.$$"
 				if cp -p -- "$f" "$tmp" && mv -Tf -- "$tmp" "$NV_RS_SYNC_REAL/$rel"; then
 					:
@@ -299,7 +341,9 @@ sync)
 			else
 				rc=1
 			fi
-		done; exit $rc' _ {} +) || {
+			done
+			trap - HUP INT TERM
+			exit $rc' _ {} +) || {
 		echo "kbuild_m.sh: failed to copy mirror artifacts into $real (the manifest records what landed; unsync removes it)" >&2
 		exit 1
 	}
@@ -323,7 +367,35 @@ unsync)
 	# is left in place with a warning. The keep list carries each such verdict
 	# into the clean sweep below, which would otherwise reach the same files
 	# through the mirror's links and delete them.
-	keep=$(mktemp "${TMPDIR:-/tmp}/kbuild-unsync-keep.XXXXXX" 2>/dev/null) || keep=
+	#
+	# The keep list lives in a private 0700 directory under a validated base
+	# -- the same ownership and permission checks mirror runs -- so another
+	# local account with write access to a non-sticky TMPDIR cannot swap the
+	# keep file's pathname after mktemp returns and have the appends below
+	# follow its replacement into a target it owns (CWE-367). Creation is
+	# not best effort: with no keep list the sweep would delete the very
+	# replacements the manifest loop spares, so a failure stops the cleanup
+	# before the manifest is removed.
+	keep_base=$(safe_tmp_base)
+	keep_dir=$(mktemp -d "$keep_base/kbuild-unsync-keep.XXXXXX" 2>/dev/null) || {
+		echo "kbuild_m.sh: failed to create the keep-list directory under $keep_base" >&2
+		exit 1
+	}
+	keep="$keep_dir/keep"
+	# Created up front: the persistence loop below reads the file even on a
+	# run that spares nothing.
+	: >"$keep"
+	# The verdicts outlive the manifest: this run's replacements are
+	# persisted beside the real tree so a LATER cleanup still spares them.
+	# The manifest is removed below, so a second unsync has no verdict left
+	# to restore; without this ledger its sweep would follow the mirror's
+	# links and delete a file the first unsync classified as user-owned.
+	# (A later sync already refuses such a path as a collision -- it is an
+	# unrecorded file by then -- so the ledger only guards the sweeps.)
+	persist="$real/.kbuild-unsync-keep"
+	if [ -f "$persist" ]; then
+		cat -- "$persist" >"$keep"
+	fi
 	if [ -f "$real/$manifest" ]; then
 		while IFS= read -r line; do
 			[ -n "$line" ] || continue
@@ -334,11 +406,9 @@ unsync)
 				out=$(cksum <"$real/$f" 2>/dev/null) || out=
 				if [ "${out%%[!0-9]*}" != "$sum" ]; then
 					echo "kbuild_m.sh: $real/$f no longer matches the recorded artifact; leaving it in place" >&2
-					if [ -n "$keep" ]; then
-						kr=$(readlink -f -- "$real/$f" 2>/dev/null) || kr=
-						if [ -n "$kr" ]; then
-							printf '%s\n' "$kr" >>"$keep"
-						fi
+					kr=$(readlink -f -- "$real/$f" 2>/dev/null) || kr=
+					if [ -n "$kr" ]; then
+						printf '%s\n' "$kr" >>"$keep"
 					fi
 					continue
 				fi
@@ -414,9 +484,23 @@ unsync)
 			fi
 			[ -f "$r" ] && rm -f -- "$r"
 		done' _ {} +) || :
-	if [ -n "$keep" ]; then
-		rm -f -- "$keep"
+	# Persist this run's verdicts for later cleanups, dropping entries whose
+	# file is gone: a replacement the user deleted in the meantime no longer
+	# needs sparing, and a path a later sync recorded and this script removed
+	# legitimately must not stay excluded from the sweep.
+	new_keep=
+	while IFS= read -r kr; do
+		[ -n "$kr" ] || continue
+		[ -e "$kr" ] || continue
+		new_keep="$new_keep$kr
+"
+	done <"$keep"
+	if [ -n "$new_keep" ]; then
+		printf '%s' "$new_keep" >"$persist"
+	else
+		rm -f -- "$persist"
 	fi
+	rm -rf -- "$keep_dir"
 	;;
 
 *)
