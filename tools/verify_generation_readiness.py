@@ -240,9 +240,12 @@ def main():
             '[package]\nname = "nvdriver-generation-readiness"\nversion = "0.0.0"\nedition = "2024"\n'
             '[dependencies]\nnv-rs-core = { path = ' + json.dumps(str(root / "src/nvidia")) + ' }\n'
             'nv-rs-abi = { path = ' + json.dumps(str(root / "src/common/abi")) + ' }\n[workspace]\n')
-        result = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
-            "--manifest-path", str(p / "Cargo.toml")], cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
-            stdout=subprocess.PIPE, check=True, text=True, timeout=300)  # cargo's errors stay on stderr
+        result = generation.run_cargo(
+            [os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
+             "--manifest-path", str(p / "Cargo.toml")],
+            cwd=root,
+            env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
+        )  # cargo's errors stay on stderr
         output = result.stdout.strip()
         observed = re.fullmatch(
             r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",

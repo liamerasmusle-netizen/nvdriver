@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import signal
 import subprocess
 import os
 import tempfile
@@ -36,6 +37,39 @@ def git(root, *args):
     return subprocess.check_output(
         ["git", "-C", str(root), *args], stderr=subprocess.PIPE, timeout=GIT_TIMEOUT
     )
+
+
+def run_cargo(cmd, *, cwd, env, capture_stderr=False, timeout=CARGO_TIMEOUT):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if capture_stderr else None,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.communicate()
+        raise
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def identity(value):
@@ -397,10 +431,13 @@ def verify(root, plan):
         (path / "src/contracts.rs").write_text(generated)
         (path / "src/main.rs").write_text(VERIFY_RS)
         env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-        run = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--offline", "--quiet",
-                              "--manifest-path", str(path / "Cargo.toml")], env=env,
-                             cwd=root, check=True, text=True, capture_output=True,
-                             timeout=CARGO_TIMEOUT)
+        run = run_cargo(
+            [os.environ.get("CARGO", "cargo"), "run", "--offline", "--quiet",
+             "--manifest-path", str(path / "Cargo.toml")],
+            env=env,
+            cwd=root,
+            capture_stderr=True,
+        )
     return {"passed": True, "target_chip": plan["target_chip"],
             "contract_source_sha256": hashlib.sha256(generated.encode()).hexdigest(),
             "verification": run.stdout.strip(),
