@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -31,16 +32,42 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
         *,
         env: dict[str, str] | None = None,
         cwd: Path | None = None,
+        timeout: float = 60,
+        cleanup_shm: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
             cwd=cwd,
-            check=False,
-            timeout=60,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.poll() is None:
+                proc.communicate()
+            if cleanup_shm:
+                try:
+                    Path(f"/dev/shm/p4-preflight-{proc.pid}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
     def _write_stub_compiler(
         self, path: Path, log_path: Path, *, fail_on: str | None = None
@@ -94,7 +121,7 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
             )
             self.assertEqual(comp.returncode, 0, msg=comp.stderr)
 
-            run_ok = self._run([str(binary)])
+            run_ok = self._run([str(binary)], cleanup_shm=True)
             self.assertEqual(run_ok.returncode, 0, msg=run_ok.stderr)
             self.assertEqual(run_ok.stdout.strip(), "P4_POSIX_SHM_REEXEC_PASS")
 
