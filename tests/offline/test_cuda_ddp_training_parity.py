@@ -233,6 +233,8 @@ int cublasGemmEx(cublasHandle_t h, int ta, int tb, int m, int n, int k,
     return 0;
 }
 
+static int g_nvrtc_destroys = 0;
+
 int nvrtcCreateProgram(nvrtcProgram *prog, const char *src, const char *name,
                        int nheaders, const char *const *headers, const char *const *inames) {
     (void)src; (void)name; (void)nheaders; (void)headers; (void)inames;
@@ -241,13 +243,29 @@ int nvrtcCreateProgram(nvrtcProgram *prog, const char *src, const char *name,
 }
 int nvrtcCompileProgram(nvrtcProgram prog, int nopts, const char *const *opts) {
     (void)prog; (void)nopts; (void)opts;
+    return env_int("FAIL_NVRTC_COMPILE");
+}
+int nvrtcGetProgramLogSize(nvrtcProgram prog, size_t *sz) {
+    (void)prog;
+    int fail = env_int("FAIL_NVRTC_LOG_SIZE");
+    if (fail) return fail;
+    *sz = strlen("stub compile error") + 1;
     return 0;
 }
-int nvrtcGetProgramLogSize(nvrtcProgram prog, size_t *sz) { (void)prog; *sz = 1; return 0; }
-int nvrtcGetProgramLog(nvrtcProgram prog, char *log) { (void)prog; log[0] = '\0'; return 0; }
+int nvrtcGetProgramLog(nvrtcProgram prog, char *log) {
+    (void)prog;
+    int fail = env_int("FAIL_NVRTC_LOG");
+    if (fail) return fail;
+    strcpy(log, "stub compile error");
+    return 0;
+}
 int nvrtcGetPTXSize(nvrtcProgram prog, size_t *sz) { (void)prog; *sz = 4; return 0; }
 int nvrtcGetPTX(nvrtcProgram prog, char *ptx) { (void)prog; memcpy(ptx, "PTX", 4); return 0; }
-int nvrtcDestroyProgram(nvrtcProgram *prog) { *prog = NULL; return 0; }
+int nvrtcDestroyProgram(nvrtcProgram *prog) {
+    if (prog && *prog) g_nvrtc_destroys++;
+    if (prog) *prog = NULL;
+    return 0;
+}
 
 int curandCreateGenerator(curandGenerator_t *gen, int type) {
     (void)type;
@@ -268,10 +286,10 @@ int curandDestroyGenerator(curandGenerator_t gen) { (void)gen; return 0; }
 __attribute__((destructor))
 static void dump_counters(void) {
     fprintf(stderr,
-            "STUB_COUNTERS peer_en=%d peer_dis=%d mem_allocs=%d mem_frees=%d streams=%d cublas=%d mods=%d ctxs=%d bad_after_ctx=%d\n",
+            "STUB_COUNTERS peer_en=%d peer_dis=%d mem_allocs=%d mem_frees=%d streams=%d cublas=%d mods=%d ctxs=%d bad_after_ctx=%d nvrtc_destroys=%d\n",
             g_peer_enables, g_peer_disables, g_mem_allocs, g_mem_frees,
             g_stream_destroys, g_cublas_destroys, g_mod_unloads,
-            g_ctx_destroys, g_bad_op_after_ctx_fail);
+            g_ctx_destroys, g_bad_op_after_ctx_fail, g_nvrtc_destroys);
 }
 """
 
@@ -396,6 +414,32 @@ class CudaDdpTrainingParityTests(unittest.TestCase):
         self.assertEqual(c["ctxs"], 2)
         self.assertEqual(c["streams"], 1)
         self.assertEqual(c["cublas"], 1)
+
+    def test_nvrtc_compile_failure_handles_log_errors_and_destroys_program(self):
+        cases = (
+            ({"FAIL_NVRTC_COMPILE": "6"}, True),
+            ({"FAIL_NVRTC_COMPILE": "6", "FAIL_NVRTC_LOG_SIZE": "1"}, False),
+            ({"FAIL_NVRTC_COMPILE": "6", "FAIL_NVRTC_LOG": "1"}, False),
+        )
+        for extra_env, expect_log in cases:
+            with self.subTest(extra_env=extra_env):
+                env = dict(os.environ, **extra_env)
+                res = subprocess.run(
+                    [str(self.probe)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("NVRTC compile failed (6)", res.stderr)
+                if expect_log:
+                    self.assertIn("stub compile error", res.stderr)
+                else:
+                    self.assertNotIn("stub compile error", res.stderr)
+                c = self._counters(res.stderr)
+                self.assertEqual(c["nvrtc_destroys"], 1)
 
 
 if __name__ == "__main__":
