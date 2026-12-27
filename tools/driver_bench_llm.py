@@ -641,9 +641,12 @@ def measure(runtime, backend, device, model, weights, options, command, emit):
             if not response.startswith("Assistant:\n"):
                 raise RuntimeError("llama-cli output file has no assistant turn")
             output = response.removeprefix("Assistant:\n")
+        else:
+            # The stdout marker is followed by two final newlines.
+            output = output.removesuffix(" [end of text]\n\n\n")
     if backend == "vulkan":
         verify_vulkan_device(log, selected, device)
-    if output.strip() in ("", "[end of text]"):
+    if not output.strip():
         raise RuntimeError(f"{runtime.completion.name} produced no greedy output")
     if not _has_model_offload(log, re.escape(selected)):
         raise RuntimeError(f"{runtime.completion.name} produced no model offload evidence for {selected}")

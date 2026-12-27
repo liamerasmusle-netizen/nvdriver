@@ -1256,7 +1256,8 @@ class LlamaBenchTest(unittest.TestCase):
                 llm.parse_llama_bench(json.dumps(rows), 2)
 
     def test_measure_extracts_only_greedy_output(self):
-        # b13304 cli-context.cpp writes both turns; completion.cpp may print only the end marker.
+        # b13304 cli-context.cpp writes both turns. completion.cpp prints two
+        # final newlines in addition to the optional end-of-generation marker.
         log = ("load_tensors: offloaded 29/29 layers to GPU\n"
                "load_tensors:        CUDA0 model buffer size =  1062.00 MiB\n"
                "llama_perf_context_print:        load time =     250.50 ms")
@@ -1265,14 +1266,20 @@ class LlamaBenchTest(unittest.TestCase):
         cases = (
             ("llama-cli", file_help, frame + "Assistant: answer\n\n", "Assistant: answer", None),
             ("llama-cli", file_help, "Assistant:\nanswer\n\n", "answer", None),
+            ("llama-cli", file_help, frame + "[end of text]\n\n", "[end of text]", None),
             ("llama-cli", file_help, frame + "\n\n", None, "no greedy output"),
             ("llama-cli", file_help, f"User:\n{llm.PROMPT}\n\n", None, "no assistant turn"),
             ("llama-cli", file_help, None, None, "did not write its output file"),
             ("llama-cli", "--no-conversation", "answer\n", "answer", None),
             ("llama-cli", "--single-turn", "answer\n", "answer", None),
-            ("llama-cli", "--no-conversation", " [end of text]\n", None, "no greedy output"),
-            ("llama-completion", "", "answer [end of text]\n", "answer [end of text]", None),
-            ("llama-completion", "", " [end of text]\n\n", None, "no greedy output"),
+            ("llama-cli", "--no-conversation", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-cli", "--no-conversation", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-completion", "", "answer [end of text]\n\n", "answer [end of text]", None),
+            ("llama-completion", "", "[end of text]\n\n", "[end of text]", None),
+            ("llama-completion", "", "[end of text] [end of text]\n\n\n", "[end of text]", None),
+            ("llama-completion", "", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "\n\n", None, "no greedy output"),
         )
         with tempfile.TemporaryDirectory() as tmp:
             model = Path(tmp) / "test.gguf"
