@@ -40,6 +40,17 @@ pub enum ImageError {
     Transform(rom_transform::Error),
     Factory(nv_rs_abi::NvStatus),
 }
+struct ClampLength<'a> {
+    target: &'a mut usize,
+    value: usize,
+    capacity: usize,
+}
+impl Drop for ClampLength<'_> {
+    fn drop(&mut self) {
+        *self.target = self.value.min(self.capacity);
+    }
+}
+
 impl PromSnapshot {
     pub(super) fn clone_lifetime(&self) -> Result<GpuLease, i32> {
         self.owner.try_clone()
@@ -50,11 +61,17 @@ impl PromSnapshot {
         apply: impl FnOnce(&mut [u8], &mut usize) -> T,
     ) -> Result<T, i32> {
         self.owner.identity()?;
+        let capacity = self.capacity;
         let backing =
             // SAFETY: `self.buffer` is an exclusively owned initialized ROM allocation of
-            // `self.capacity` bytes valid for the lifetime of `&mut self`.
-            unsafe { core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.capacity) };
-        Ok(apply(backing, &mut self.bytes))
+            // `capacity` bytes valid for the lifetime of `&mut self`.
+            unsafe { core::slice::from_raw_parts_mut(self.buffer.as_ptr(), capacity) };
+        let mut len = ClampLength {
+            value: self.bytes,
+            target: &mut self.bytes,
+            capacity,
+        };
+        Ok(apply(backing, &mut len.value))
     }
     /// Capture a raw prefix after the real factory has selected PROM acquisition.
     ///
@@ -111,7 +128,9 @@ impl PromSnapshot {
     /// Removal may begin after this check; storage remains owned by self.
     pub fn bytes(&self) -> Result<&[u8], i32> {
         self.owner.identity()?;
-        // SAFETY: `self.buffer` is an owned initialized ROM allocation with `self.bytes <= self.capacity`
+        // SAFETY: `self.buffer` is an owned initialized ROM allocation of `self.capacity` bytes,
+        // every length mutation (`with_tail_candidate`, `transform_candidate`, `normalize_prefix`)
+        // clamps `self.bytes` to `self.capacity` (via `ClampLength` on Drop/unwind or `.min()`),
         // and no mutable borrow exists while `&self` is held.
         Ok(unsafe { core::slice::from_raw_parts(self.buffer.as_ptr(), self.bytes) })
     }
@@ -136,10 +155,11 @@ impl PromSnapshot {
     pub fn normalize_prefix(&mut self) -> Result<rom_descriptors::Normalized, ImageError> {
         self.owner.identity().map_err(ImageError::Unavailable)?;
         // SAFETY: `&mut self` grants exclusive access to the owned initialized ROM allocation
-        // of `self.bytes <= self.capacity` bytes at `self.buffer`.
+        // of `self.capacity` bytes at `self.buffer`, and every length mutation enforces
+        // `self.bytes <= self.capacity` (via `ClampLength` on Drop/unwind or `.min()`).
         let bytes = unsafe { core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.bytes) };
         let result = rom_descriptors::normalize_prefix(bytes).map_err(ImageError::Validation)?;
-        self.bytes = result.bytes;
+        self.bytes = result.bytes.min(self.capacity);
         Ok(result)
     }
     /// Caller establishes actual GV100 CPU descriptor-path selection as
@@ -206,8 +226,14 @@ impl PromSnapshot {
         // register-route and lock contract.
         unsafe {
             self.owner.identity().map_err(ImageError::Unavailable)?;
-            let data = core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.capacity);
-            rom_transform::transform(data, &mut self.bytes, bit_offset, registers)
+            let capacity = self.capacity;
+            let data = core::slice::from_raw_parts_mut(self.buffer.as_ptr(), capacity);
+            let mut len = ClampLength {
+                value: self.bytes,
+                target: &mut self.bytes,
+                capacity,
+            };
+            rom_transform::transform(data, &mut len.value, bit_offset, registers)
                 .map_err(ImageError::Transform)
         }
     }
