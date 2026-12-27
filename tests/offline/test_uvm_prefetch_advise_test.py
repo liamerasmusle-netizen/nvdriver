@@ -33,12 +33,20 @@ typedef uint64_t CUdeviceptr;
 #define CU_DEVICE_CPU ((CUdevice)-1)
 #define CU_DEVICE_INVALID ((CUdevice)-2)
 
+static int g_dlopen_calls = 0, g_dlclose_calls = 0;
+
 extern void *__real_dlopen(const char *path, int flags);
+extern int __real_dlclose(void *handle);
 void *__wrap_dlopen(const char *path, int flags) {
     if (path && strstr(path, "libcuda")) {
+        g_dlopen_calls++;
         return __real_dlopen(NULL, RTLD_NOW);
     }
     return __real_dlopen(path, flags);
+}
+int __wrap_dlclose(void *handle) {
+    g_dlclose_calls++;
+    return __real_dlclose(handle);
 }
 
 static int env_int(const char *name) {
@@ -106,8 +114,13 @@ CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytes, unsigned int flags) 
 CUresult cuMemFree_v2(CUdeviceptr dptr) {
     g_mem_frees++;
     free((void *)(uintptr_t)dptr);
-    int fail = env_int("FAIL_MEM_FREE");
-    if (fail && g_mem_frees == 1) return fail;
+    if (g_mem_frees == 1) {
+        int fail = env_int("FAIL_MEM_FREE");
+        if (fail) return fail;
+    } else if (g_mem_frees == 2) {
+        int fail2 = env_int("FAIL_MEM_FREE_2");
+        if (fail2) return fail2;
+    }
     return 0;
 }
 
@@ -211,9 +224,9 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned
 
 __attribute__((destructor))
 static void dump_counters(void) {
-    fprintf(stderr, "STUB_COUNTERS mem=%d/%d mods=%d streams=%d ctxs=%d prefetches=%d\n",
+    fprintf(stderr, "STUB_COUNTERS mem=%d/%d mods=%d streams=%d ctxs=%d prefetches=%d dl=%d/%d\n",
             g_mem_allocs, g_mem_frees, g_mod_unloads, g_stream_destroys,
-            g_ctx_destroys, g_prefetches);
+            g_ctx_destroys, g_prefetches, g_dlopen_calls, g_dlclose_calls);
 }
 """
 
@@ -233,6 +246,7 @@ def _build_probe(tmpdir: Path) -> Path:
             "-Werror",
             "-rdynamic",
             "-Wl,--wrap=dlopen",
+            "-Wl,--wrap=dlclose",
             "-I",
             str(ROOT / "tools"),
             str(SOURCE),
@@ -276,6 +290,9 @@ class UvmPrefetchAdviseTests(unittest.TestCase):
                 self.assertEqual(f["mods"], "1", line)
                 self.assertEqual(f["streams"], "1", line)
                 self.assertEqual(f["ctxs"], "1", line)
+                dl_o, dl_c = f["dl"].split("/")
+                self.assertGreaterEqual(int(dl_o), 1, line)
+                self.assertEqual(dl_o, dl_c, line)
                 return f
         self.fail(f"missing STUB_COUNTERS in stderr: {stderr!r}")
 
@@ -310,14 +327,39 @@ class UvmPrefetchAdviseTests(unittest.TestCase):
 
     def test_teardown_failures_gate_passed_and_finish_cleanup(self) -> None:
         for mode in ("full", "prefetched-only"):
-            for env_key in ("FAIL_MEM_FREE", "FAIL_MOD_UNLOAD", "FAIL_STREAM_DESTROY", "FAIL_CTX_DESTROY"):
+            for env_key, rc in (
+                ("FAIL_MEM_FREE", 701),
+                ("FAIL_MEM_FREE_2", 702),
+                ("FAIL_MOD_UNLOAD", 703),
+                ("FAIL_STREAM_DESTROY", 704),
+                ("FAIL_CTX_DESTROY", 705),
+            ):
                 with self.subTest(mode=mode, env_key=env_key):
-                    res = self._run("--mode", mode, extra_env={env_key: "700"})
+                    res = self._run("--mode", mode, extra_env={env_key: str(rc)})
                     self.assertEqual(res.returncode, 1)
                     report = json.loads(res.stdout)
                     self.assertFalse(report["passed"])
-                    self.assertEqual(report["rc_teardown"], 700)
+                    self.assertEqual(report["rc_teardown"], rc)
                     self._assert_freed(res.stderr)
+
+    def test_simultaneous_teardown_errors_preserve_first_error(self) -> None:
+        for mode in ("full", "prefetched-only"):
+            with self.subTest(mode=mode):
+                res = self._run(
+                    "--mode",
+                    mode,
+                    extra_env={
+                        "FAIL_MEM_FREE_2": "712",
+                        "FAIL_MOD_UNLOAD": "713",
+                        "FAIL_STREAM_DESTROY": "714",
+                        "FAIL_CTX_DESTROY": "715",
+                    },
+                )
+                self.assertEqual(res.returncode, 1)
+                report = json.loads(res.stdout)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["rc_teardown"], 712)
+                self._assert_freed(res.stderr)
 
     def test_bad_cli_args_exit_2(self) -> None:
         for argv in (("--mode",), ("--mode", "invalid"), ("--bad",), ("",)):
