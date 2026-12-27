@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +34,8 @@ static int g_ctx_created = 0;
 static int g_ctx_destroyed = 0;
 static int g_live_ctxs = 0;
 static int g_max_live_ctxs = 0;
+static uint8_t g_ctx_alive[256];
+static int g_invalid_ctx_destroys = 0;
 
 static int g_mod_loaded = 0;
 static int g_mod_unloaded = 0;
@@ -69,13 +72,15 @@ static void report_counts(void) {
     if (!f) return;
     fprintf(
         f,
-        "{\"ctx_created\":%d,\"ctx_destroyed\":%d,\"max_live_ctxs\":%d,"
+        "{\"ctx_created\":%d,\"ctx_destroyed\":%d,\"live_ctxs\":%d,\"max_live_ctxs\":%d,"
+        "\"invalid_ctx_destroys\":%d,"
         "\"mod_loaded\":%d,\"mod_unloaded\":%d,"
         "\"buf_allocs\":%d,\"buf_frees\":%d,\"max_live_bufs\":%d,"
         "\"stream_created\":%d,\"stream_destroyed\":%d,\"max_live_streams\":%d,"
         "\"event_created\":%d,\"event_destroyed\":%d,\"max_live_events\":%d,"
         "\"dlopen_calls\":%d,\"dlclose_calls\":%d}\n",
-        g_ctx_created, g_ctx_destroyed, g_max_live_ctxs,
+        g_ctx_created, g_ctx_destroyed, g_live_ctxs, g_max_live_ctxs,
+        g_invalid_ctx_destroys,
         g_mod_loaded, g_mod_unloaded,
         g_buf_allocs, g_buf_frees, g_max_live_bufs,
         g_stream_created, g_stream_destroyed, g_max_live_streams,
@@ -139,15 +144,28 @@ CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
 CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
     (void)flags;
     (void)dev;
+    int idx = g_ctx_created;
+    if (idx < 0 || idx >= 256) return 2;
     g_ctx_created++;
+    g_ctx_alive[idx] = 1;
     g_live_ctxs++;
     if (g_live_ctxs > g_max_live_ctxs) g_max_live_ctxs = g_live_ctxs;
-    *pctx = (CUcontext)(uintptr_t)(0x1000 + g_ctx_created);
+    *pctx = (CUcontext)(uintptr_t)(0x1001 + idx);
     return 0;
 }
 
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
-    (void)ctx;
+    uintptr_t raw = (uintptr_t)ctx;
+    if (raw < 0x1001 || raw >= 0x1001 + 256) {
+        g_invalid_ctx_destroys++;
+        return 201;
+    }
+    size_t idx = (size_t)(raw - 0x1001);
+    if (!g_ctx_alive[idx]) {
+        g_invalid_ctx_destroys++;
+        return 201;
+    }
+    g_ctx_alive[idx] = 0;
     g_ctx_destroyed++;
     g_live_ctxs--;
     if (want_fail("phase1_ctx_destroy") && g_ctx_destroyed == 1 && !g_injected_once) {
@@ -320,6 +338,7 @@ CUresult cuLaunchKernel(
 """
 
 
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class CudaRmDynamicScaleStressTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -397,6 +416,8 @@ class CudaRmDynamicScaleStressTests(unittest.TestCase):
         self.assertEqual(counts["max_live_bufs"], 3200)
         self.assertEqual(counts["ctx_created"], 73)
         self.assertEqual(counts["ctx_destroyed"], 73)
+        self.assertEqual(counts["live_ctxs"], 0)
+        self.assertEqual(counts["invalid_ctx_destroys"], 0)
         self.assertEqual(counts["max_live_ctxs"], 6)
         self.assertEqual(counts["mod_loaded"], 73)
         self.assertEqual(counts["mod_unloaded"], 73)
@@ -429,6 +450,8 @@ class CudaRmDynamicScaleStressTests(unittest.TestCase):
                 self.assertEqual(payload["rc_teardown"], expected_rc)
                 self.assertEqual(payload["failed_step"], step)
                 self.assertEqual(counts["ctx_destroyed"], 73)
+                self.assertEqual(counts["live_ctxs"], 0)
+                self.assertEqual(counts["invalid_ctx_destroys"], 0)
                 self.assertEqual(counts["buf_frees"], exp_frees)
                 self.assertEqual(counts["mod_unloaded"], exp_mods)
                 self.assertEqual(counts["stream_destroyed"], exp_streams)
