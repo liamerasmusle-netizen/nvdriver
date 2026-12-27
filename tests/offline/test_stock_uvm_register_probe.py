@@ -78,6 +78,11 @@ static int env_int(const char *name) {
     return (v && *v) ? atoi(v) : 0;
 }
 
+static uint32_t env_u32(const char *name) {
+    const char *v = getenv(name);
+    return (v && *v) ? (uint32_t)strtoul(v, NULL, 0) : 0u;
+}
+
 static int g_ctl_fd = -1;
 static int g_gpu_fd = -1;
 static int g_uvm_fd = -1;
@@ -126,12 +131,30 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
     if (fd == g_ctl_fd) {
         if (req == _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_ALLOC, nv_rm_alloc_t)) {
             nv_rm_alloc_t *p = (nv_rm_alloc_t *)arg;
+            uint32_t fail_cls = env_u32("FAIL_RM_ALLOC_CLASS");
+            if (fail_cls && p->hClass == fail_cls) {
+                if (env_int("FAIL_RM_ALLOC_IOCTL")) {
+                    errno = EIO;
+                    return -1;
+                }
+                p->status = 0x1f;
+                return 0;
+            }
             if (p->hClass == 0x0041) p->hObjectNew = 0xc1d00001u;
             p->status = 0;
             return 0;
         }
         if (req == _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_CONTROL, nv_rm_control_t)) {
             nv_rm_control_t *c = (nv_rm_control_t *)arg;
+            if (env_int("FAIL_GID_IOCTL")) {
+                errno = EIO;
+                return -1;
+            }
+            uint32_t gid_st = env_u32("FAIL_GID_STATUS");
+            if (gid_st) {
+                c->status = gid_st;
+                return 0;
+            }
             nv2080_gid_info_t *gid = (nv2080_gid_info_t *)(uintptr_t)c->params;
             const char *mode = getenv("GID_MODE");
             if (mode && strcmp(mode, "binary") == 0) {
@@ -151,6 +174,10 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
         if (req == _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, nv_rm_free_t)) {
             nv_rm_free_t *fr = (nv_rm_free_t *)arg;
             g_rm_frees++;
+            if (env_int("FAIL_RM_FREE_IOCTL")) {
+                errno = EIO;
+                return -1;
+            }
             fr->status = (uint32_t)env_int("FAIL_RM_FREE_STATUS");
             return 0;
         }
@@ -260,26 +287,52 @@ class StockUvmRegisterProbeTests(unittest.TestCase):
 
     def test_early_failures_still_free_rm_client(self) -> None:
         cases = (
-            ({"GID_MODE": "bad"}, 5, "0", "0", "0"),
-            ({"FAIL_OPEN_UVM": "1"}, 6, "0", "0", "0"),
-            ({"FAIL_UVM_INIT_STATUS": "1"}, 7, "1", "0", "0"),
-            ({"FAIL_UVM_REG_STATUS": "2"}, 8, "1", "1", "0"),
-            ({"FAIL_UVM_UNREG_STATUS": "3"}, 9, "1", "1", "1"),
+            ({"FAIL_RM_ALLOC_CLASS": "0x0041"}, 2, "0", "0", "0", "0"),
+            ({"FAIL_RM_ALLOC_CLASS": "0x0041", "FAIL_RM_ALLOC_IOCTL": "1"}, 2, "0", "0", "0", "0"),
+            ({"FAIL_RM_ALLOC_CLASS": "0x0080"}, 3, "1", "0", "0", "0"),
+            ({"FAIL_RM_ALLOC_CLASS": "0x2080"}, 4, "1", "0", "0", "0"),
+            ({"FAIL_GID_IOCTL": "1"}, 5, "1", "0", "0", "0"),
+            ({"FAIL_GID_STATUS": "0x1f"}, 5, "1", "0", "0", "0"),
+            ({"GID_MODE": "bad"}, 5, "1", "0", "0", "0"),
+            ({"FAIL_OPEN_UVM": "1"}, 6, "1", "0", "0", "0"),
+            ({"FAIL_UVM_INIT_STATUS": "1"}, 7, "1", "1", "0", "0"),
+            ({"FAIL_UVM_REG_STATUS": "2"}, 8, "1", "1", "1", "0"),
+            ({"FAIL_UVM_UNREG_STATUS": "3"}, 9, "1", "1", "1", "1"),
         )
-        for extra_env, want_rc, inits, regs, unregs in cases:
+        for extra_env, want_rc, rm_frees, inits, regs, unregs in cases:
             with self.subTest(extra_env=extra_env):
                 res = self._run(extra_env=extra_env)
                 self.assertEqual(res.returncode, want_rc, res.stderr)
                 c = self._counters(res.stderr)
-                self.assertEqual(c["rm_frees"], "1")
+                self.assertEqual(c["rm_frees"], rm_frees)
                 self.assertEqual(c["inits"], inits)
                 self.assertEqual(c["regs"], regs)
                 self.assertEqual(c["unregs"], unregs)
 
-    def test_rm_free_failure_returns_exit_10(self) -> None:
-        res = self._run(extra_env={"FAIL_RM_FREE_STATUS": "5"})
-        self.assertEqual(res.returncode, 10)
-        self.assertIn("RM_FREE(", res.stderr)
+    def test_rm_free_failure_returns_exit_10_and_preserves_earlier_error(self) -> None:
+        for extra_env in (
+            {"FAIL_RM_FREE_STATUS": "5"},
+            {"FAIL_RM_FREE_IOCTL": "1"},
+        ):
+            with self.subTest(extra_env=extra_env):
+                res = self._run(extra_env=extra_env)
+                self.assertEqual(res.returncode, 10)
+                self.assertIn("RM_FREE(", res.stderr)
+                c = self._counters(res.stderr)
+                self.assertEqual(c["rm_frees"], "1")
+
+        # Earlier failure (exit 8) must be preserved even when RM_FREE also fails.
+        for free_env in (
+            {"FAIL_RM_FREE_STATUS": "5"},
+            {"FAIL_RM_FREE_IOCTL": "1"},
+        ):
+            with self.subTest(preserved=free_env):
+                env = {"FAIL_UVM_REG_STATUS": "2", **free_env}
+                res = self._run(extra_env=env)
+                self.assertEqual(res.returncode, 8, res.stderr)
+                self.assertIn("RM_FREE(", res.stderr)
+                c = self._counters(res.stderr)
+                self.assertEqual(c["rm_frees"], "1")
 
     def test_empty_path_rejected_with_usage_exit_2(self) -> None:
         res = self._run("")
