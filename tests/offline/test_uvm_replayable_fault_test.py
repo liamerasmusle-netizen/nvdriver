@@ -8,11 +8,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools" / "uvm_replayable_fault_test.c"
+sys.path.insert(0, str(ROOT / "tests" / "vm"))
+from cc_helper import cc_cmd  # noqa: E402
+
+CC_CMD = cc_cmd()
 
 STUB_C = r"""
 #define _GNU_SOURCE
@@ -158,10 +163,9 @@ def _build_probe(tmpdir: Path) -> Path:
     stub = tmpdir / "stub.c"
     exe = tmpdir / "uvm_replayable_fault_test"
     stub.write_text(STUB_C, encoding="utf-8")
-    cc = os.environ.get("CC", "cc")
     subprocess.run(
         [
-            cc,
+            *CC_CMD,
             "-O2",
             "-Wall",
             "-Wextra",
@@ -184,7 +188,7 @@ def _build_probe(tmpdir: Path) -> Path:
     return exe
 
 
-@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+@unittest.skipUnless(bool(CC_CMD) and shutil.which(CC_CMD[0]) is not None, "needs a C compiler")
 class UvmReplayableFaultTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
