@@ -118,7 +118,8 @@ def decode_surface(surface):
     finally:
         os.chdir(caller_dir)
     libs = Path(subprocess.check_output(
-        [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc], cwd=ROOT, text=True
+        [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc],
+        cwd=ROOT, text=True, timeout=300,
     ).strip())
     with tempfile.TemporaryDirectory() as tmp:
         reader = Path(tmp) / "vf_capture"
@@ -126,8 +127,8 @@ def decode_surface(surface):
             rustc, "--edition=2024", "-Dwarnings",
             "-L", f"dependency={libs}", "--extern", f"nv_rs_core={libs}/libnv_rs_core.rlib",
             "tools/check_gv100_vf_capture.rs", "-o", reader,
-        ], cwd=ROOT, check=True)
-        return json.loads(subprocess.check_output([reader], input=surface))
+        ], cwd=ROOT, check=True, timeout=120)
+        return json.loads(subprocess.check_output([reader], input=surface, timeout=60))
 
 
 def main():
@@ -140,7 +141,10 @@ def main():
         provenance["archive_sha256"] = args.sha256.lower()
         provenance["snapshot_sha256"] = hashlib.sha256(surface).hexdigest()
         provenance["readback"] = decode_surface(surface)
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (
+        OSError, ValueError, tarfile.TarError,
+        subprocess.CalledProcessError, subprocess.TimeoutExpired,
+    ) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(provenance, sort_keys=True))
 
