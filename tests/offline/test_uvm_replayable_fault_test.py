@@ -29,12 +29,20 @@ typedef void *CUmodule;
 typedef void *CUfunction;
 typedef uint64_t CUdeviceptr;
 
+static int g_dlopen_calls = 0, g_dlclose_calls = 0;
+
 extern void *__real_dlopen(const char *path, int flags);
+extern int __real_dlclose(void *handle);
 void *__wrap_dlopen(const char *path, int flags) {
     if (path && strstr(path, "libcuda")) {
+        g_dlopen_calls++;
         return __real_dlopen(NULL, RTLD_NOW);
     }
     return __real_dlopen(path, flags);
+}
+int __wrap_dlclose(void *handle) {
+    g_dlclose_calls++;
+    return __real_dlclose(handle);
 }
 
 static int env_int(const char *name) {
@@ -71,6 +79,8 @@ CUresult cuCtxSynchronize(void) { return 0; }
 
 CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytes, unsigned int flags) {
     (void)flags;
+    int fail_at = env_int("FAIL_ALLOC_AT");
+    if (fail_at && (g_mem_allocs + 1) == fail_at) return 2;
     void *p = calloc(1, bytes ? bytes : 1);
     if (!p) return 2;
     g_mem_allocs++;
@@ -137,9 +147,9 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned
 
 __attribute__((destructor))
 static void dump_counters(void) {
-    fprintf(stderr, "STUB_COUNTERS mem=%d/%d mods=%d/%d ctxs=%d/%d\n",
+    fprintf(stderr, "STUB_COUNTERS mem=%d/%d mods=%d/%d ctxs=%d/%d dl=%d/%d\n",
             g_mem_allocs, g_mem_frees, g_mod_loads, g_mod_unloads,
-            g_ctx_creates, g_ctx_destroys);
+            g_ctx_creates, g_ctx_destroys, g_dlopen_calls, g_dlclose_calls);
 }
 """
 
@@ -159,6 +169,7 @@ def _build_probe(tmpdir: Path) -> Path:
             "-Werror",
             "-rdynamic",
             "-Wl,--wrap=dlopen",
+            "-Wl,--wrap=dlclose",
             "-I",
             str(ROOT / "tools"),
             str(SOURCE),
@@ -194,13 +205,16 @@ class UvmReplayableFaultTests(unittest.TestCase):
             timeout=30,
         )
 
-    def _assert_balanced(self, stderr: str) -> None:
+    def _assert_balanced(self, stderr: str, *, want_mem: str = "3/3", want_mods: str = "2/2") -> None:
         for line in stderr.splitlines():
             if line.startswith("STUB_COUNTERS "):
                 f = dict(item.split("=", 1) for item in line.split()[1:])
-                self.assertEqual(f["mem"], "3/3", line)
-                self.assertEqual(f["mods"], "2/2", line)
+                self.assertEqual(f["mem"], want_mem, line)
+                self.assertEqual(f["mods"], want_mods, line)
                 self.assertEqual(f["ctxs"], "1/1", line)
+                dl_o, dl_c = f["dl"].split("/")
+                self.assertGreaterEqual(int(dl_o), 1, line)
+                self.assertEqual(dl_o, dl_c, line)
                 return
         self.fail(f"missing STUB_COUNTERS in stderr: {stderr!r}")
 
@@ -220,14 +234,34 @@ class UvmReplayableFaultTests(unittest.TestCase):
                 self._assert_balanced(res.stderr)
 
     def test_teardown_failures_gate_passed_and_finish_cleanup(self) -> None:
-        for env_key in ("FAIL_MOD_UNLOAD", "FAIL_MEM_FREE", "FAIL_CTX_DESTROY"):
-            with self.subTest(env_key=env_key):
-                res = self._run(extra_env={env_key: "700"})
+        cases = (
+            ({"FAIL_MOD_UNLOAD": "700", "FAIL_ALLOC_AT": "3"}, "2/2", "1/1"),
+            ({"FAIL_MEM_FREE": "700", "FAIL_ALLOC_AT": "3"}, "2/2", "1/1"),
+            ({"FAIL_CTX_DESTROY": "700"}, "3/3", "2/2"),
+        )
+        for extra_env, want_mem, want_mods in cases:
+            with self.subTest(extra_env=extra_env):
+                res = self._run(extra_env=extra_env)
                 self.assertEqual(res.returncode, 1)
                 report = json.loads(res.stdout)
                 self.assertFalse(report["passed"])
                 self.assertEqual(report["rc_teardown"], 700)
-                self._assert_balanced(res.stderr)
+                self._assert_balanced(res.stderr, want_mem=want_mem, want_mods=want_mods)
+
+    def test_simultaneous_teardown_errors_preserve_first_error_and_finish_cleanup(self) -> None:
+        res = self._run(
+            extra_env={
+                "FAIL_MOD_UNLOAD": "701",
+                "FAIL_MEM_FREE": "702",
+                "FAIL_CTX_DESTROY": "703",
+                "FAIL_ALLOC_AT": "3",
+            }
+        )
+        self.assertEqual(res.returncode, 1)
+        report = json.loads(res.stdout)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["rc_teardown"], 701)
+        self._assert_balanced(res.stderr, want_mem="2/2", want_mods="1/1")
 
     def test_bad_cli_args_exit_2(self) -> None:
         for argv in (("",), ("-h",), ("a", "b")):
