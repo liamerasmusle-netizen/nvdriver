@@ -474,6 +474,22 @@ static void test_context_create_and_platform_dev(void)
     assert(pci.dev.refcount == 0 && mock_live_kzalloc == 0);
 }
 
+#ifdef CONFIG_X86
+static void assert_clflush_range(const void *base, u64 offset, u64 bytes)
+{
+    unsigned long start = ((unsigned long)base + (unsigned long)offset) & ~63UL;
+    unsigned long end = (unsigned long)base + (unsigned long)offset + (unsigned long)bytes;
+    int idx = 0;
+
+    assert(mock_mb_calls == 2);
+    for (unsigned long p = start; p < end; p += 64UL, idx++) {
+        assert(idx < mock_clflush_count);
+        assert(mock_clflush_addrs[idx] == p);
+    }
+    assert(mock_clflush_count == idx);
+}
+#endif
+
 static void test_pri_error_avoidance_and_data_ops(void)
 {
     struct nv_rs_pci pci;
@@ -536,14 +552,20 @@ static void test_pri_error_avoidance_and_data_ops(void)
 
     mock_clflush_count = 0;
     mock_mb_calls = 0;
+    mock_wmb_calls = 0;
     assert(nv_rs_dma_sync_device(ctx, &b, &m, 10, 120) == 0);
+    assert(mock_wmb_calls == 1);
 #ifdef CONFIG_X86
-    /* Range [cpu+10, cpu+130) crosses at least 2 (or 3) 64-byte cache lines */
-    assert(mock_clflush_count >= 2 && mock_mb_calls == 2);
-    assert(mock_clflush_addrs[0] == (((unsigned long)cpu_ptr + 10UL) & ~63UL));
-    assert(mock_clflush_addrs[mock_clflush_count - 1] + 64UL >= (unsigned long)cpu_ptr + 130UL);
+    assert_clflush_range(cpu_ptr, 10, 120);
 #endif
+    mock_clflush_count = 0;
+    mock_mb_calls = 0;
+    mock_rmb_calls = 0;
     assert(nv_rs_dma_sync_cpu(ctx, &b, &m, 10, 120) == 0);
+    assert(mock_rmb_calls == 1);
+#ifdef CONFIG_X86
+    assert_clflush_range(cpu_ptr, 10, 120);
+#endif
     assert(nv_rs_dma_sync_cpu(ctx, &b, &m, 0, 0) == -EINVAL);
 
     int mb_before = mock_mb_calls;
