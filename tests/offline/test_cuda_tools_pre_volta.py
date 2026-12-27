@@ -96,7 +96,7 @@ class CudaToolsPreVoltaTests(unittest.TestCase):
         if not exe.exists():
             src = exe.with_suffix(".c")
             src.write_text(HARNESS.replace("TOOL_PATH", str(ROOT / "tools" / (tool + ".c"))), encoding="utf-8")
-            subprocess.run(["cc", "-O1", "-Wall", str(src), "-ldl", "-lm", "-o", str(exe)], check=True)
+            subprocess.run(["cc", "-O1", "-Wall", str(src), "-ldl", "-lm", "-o", str(exe)], check=True, timeout=60)
         run = subprocess.run([str(exe), *args], env={**os.environ, "CC_UNDER_TEST": cc, **env},
                              capture_output=True, text=True, timeout=10, check=False)
         return [line[len("arch:"):] for line in run.stderr.splitlines() if line.startswith("arch:")]
