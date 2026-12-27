@@ -24,6 +24,7 @@ static int g_dlopen_calls = 0;
 static int g_dlclose_calls = 0;
 static int g_atexit_registered = 0;
 static int g_sync_create_calls = 0;
+static int g_alloc_mem_type = -1;
 
 static const char *scenario(void) {
     const char *s = getenv("SCENARIO");
@@ -37,8 +38,8 @@ static void report_counts(void) {
     if (!f) return;
     fprintf(
         f,
-        "{\"dlopen_calls\":%d,\"dlclose_calls\":%d,\"sync_create_calls\":%d}\n",
-        g_dlopen_calls, g_dlclose_calls, g_sync_create_calls
+        "{\"dlopen_calls\":%d,\"dlclose_calls\":%d,\"sync_create_calls\":%d,\"alloc_mem_type\":%d}\n",
+        g_dlopen_calls, g_dlclose_calls, g_sync_create_calls, g_alloc_mem_type
     );
     fclose(f);
 }
@@ -156,7 +157,12 @@ void vkGetPhysicalDeviceQueueFamilyProperties(void *pd, uint32_t *count, VkQFam 
 void vkGetPhysicalDeviceMemoryProperties(void *pd, VkMemProps *m) {
     (void)pd;
     memset(m, 0, sizeof(*m));
-    m->count = strcmp(scenario(), "vk_oob_memtypes") == 0 ? 64u : 0u;
+    if (strcmp(scenario(), "vk_oob_memtypes") == 0) {
+        m->count = 64u;
+        /* Sits immediately past types[31]; without the 32-entry cap, types[32].flags
+         * reads heap_count and spuriously matches DEVICE_LOCAL_BIT when bits != 0. */
+        m->heap_count = 0xFFFFFFFFu;
+    }
 }
 int32_t vkCreateDevice(void *pd, const void *dci, const void *alloc, void **dev) {
     (void)pd; (void)dci; (void)alloc;
@@ -167,7 +173,19 @@ static void stub_vkDestroyDevice(void *d, const void *a) { (void)d; (void)a; }
 static void stub_vkGetDeviceQueue(void *d, uint32_t f, uint32_t i, void **q) { (void)d; (void)f; (void)i; *q = (void *)0x704; }
 static int32_t stub_vkCreateImage(void *d, const void *ci, const void *a, uint64_t *img) { (void)d; (void)ci; (void)a; *img = 1; return 0; }
 static void stub_vkDestroyImage(void *d, uint64_t img, const void *a) { (void)d; (void)img; (void)a; }
-static void stub_vkGetImageMemoryRequirements(void *d, uint64_t img, VkMemReq *r) { (void)d; (void)img; r->size = 4096; r->align = 4096; r->bits = 0; }
+static void stub_vkGetImageMemoryRequirements(void *d, uint64_t img, VkMemReq *r) {
+    (void)d; (void)img;
+    r->size = 4096;
+    r->align = 4096;
+    r->bits = 0xFFFFFFFFu;
+}
+typedef struct { uint32_t sType; const void *pNext; uint64_t allocationSize; uint32_t memoryTypeIndex; } VkMemAllocInfo;
+static int32_t stub_vkAllocateMemory(void *d, const void *ai, const void *a, uint64_t *mem) {
+    (void)d; (void)a; (void)mem;
+    const VkMemAllocInfo *info = (const VkMemAllocInfo *)ai;
+    g_alloc_mem_type = (int)info->memoryTypeIndex;
+    return -1;
+}
 static void stub_noop(void) {}
 
 void *vkGetDeviceProcAddr(void *dev, const char *name) {
@@ -177,6 +195,7 @@ void *vkGetDeviceProcAddr(void *dev, const char *name) {
     if (strcmp(name, "vkCreateImage") == 0) return (void *)(uintptr_t)stub_vkCreateImage;
     if (strcmp(name, "vkDestroyImage") == 0) return (void *)(uintptr_t)stub_vkDestroyImage;
     if (strcmp(name, "vkGetImageMemoryRequirements") == 0) return (void *)(uintptr_t)stub_vkGetImageMemoryRequirements;
+    if (strcmp(name, "vkAllocateMemory") == 0) return (void *)(uintptr_t)stub_vkAllocateMemory;
     return (void *)(uintptr_t)stub_noop;
 }
 
@@ -266,7 +285,9 @@ class DesktopGlVkProbeSafetyTests(unittest.TestCase):
 
         proc, counts = self._run(["--only-vk"], "vk_oob_memtypes")
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("no memory type for image", proc.stderr)
+        # With types[0..31].flags == 0 and heap_count == 0xFFFFFFFFu at types[32],
+        # find_memory_type must ignore types[>=32] and fall back to index 0 (not 32).
+        self.assertEqual(counts["alloc_mem_type"], 0, msg=proc.stderr)
         self.assertEqual(counts["dlopen_calls"], 1)
         self.assertEqual(counts["dlclose_calls"], 1)
 
