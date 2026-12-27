@@ -28,8 +28,14 @@ def require(ok, message):
         raise ValueError(message)
 
 
+GIT_TIMEOUT = 60
+CARGO_TIMEOUT = 300
+
+
 def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.PIPE)
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args], stderr=subprocess.PIPE, timeout=GIT_TIMEOUT
+    )
 
 
 def identity(value):
@@ -290,7 +296,8 @@ def check(root, plan):
 
 
 RUST_KIND = dict(zip(DOMAINS, ("Memory", "Scheduler", "Compute", "Graphics", "Media",
-                 "Display", "Copy", "PowerThermal", "Firmware", "InterruptReset", "Interconnect")))
+                 "Display", "Copy", "PowerThermal", "Firmware", "InterruptReset", "Interconnect"),
+                 strict=True))
 
 
 def rust_id(c):
@@ -392,7 +399,8 @@ def verify(root, plan):
         env = dict(os.environ, CARGO_TARGET_DIR=str(target))
         run = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--offline", "--quiet",
                               "--manifest-path", str(path / "Cargo.toml")], env=env,
-                             cwd=root, check=True, text=True, capture_output=True)
+                             cwd=root, check=True, text=True, capture_output=True,
+                             timeout=CARGO_TIMEOUT)
     return {"passed": True, "target_chip": plan["target_chip"],
             "contract_source_sha256": hashlib.sha256(generated.encode()).hexdigest(),
             "verification": run.stdout.strip(),
