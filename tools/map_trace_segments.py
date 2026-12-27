@@ -760,8 +760,8 @@ def other_bars():
         return None
     try:
         text = subprocess.run(["grep", "-E", r"^[RW] [0-9] [0-9.]+ [0-9]+ 0x39a[0-8]", str(FULL_TRACE)],
-                              check=True, capture_output=True, text=True, env={"LC_ALL": "C"}).stdout
-    except (OSError, subprocess.CalledProcessError):
+                              check=True, capture_output=True, text=True, env={"LC_ALL": "C"}, timeout=60).stdout
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     out = []
     for line in text.splitlines():
