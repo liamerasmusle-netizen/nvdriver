@@ -49,6 +49,8 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
             [sys.executable, "-O", str(ROOT / "tools/generate_native_runlist_oracle.py"), "--check"],
             capture_output=True,
             text=True,
+            check=False,
+            timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(report_path.read_bytes(), before)
@@ -71,6 +73,8 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
                 [sys.executable, "-O", str(ROOT / rel), "--check"],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=120,
             )
             self.assertEqual(
                 proc.returncode,
