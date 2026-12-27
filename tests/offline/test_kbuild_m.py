@@ -225,10 +225,14 @@ class KbuildMTests(unittest.TestCase):
         # The real sources are untouched.
         self.assertTrue((real / "uvm_bridge" / "Kbuild").is_file())
 
-    def test_unsync_cleans_without_the_mirror(self):
-        # The ledger lives in the real tree, so cleanup still works when the
-        # temporary mirror is gone (a wiped $TMPDIR must not strand artifacts
-        # in the checkout).
+    def test_unsync_refuses_a_missing_mirror_and_cleans_once_it_is_back(self):
+        # The clean sweep reaches the checkout's artifacts through the
+        # mirror's links, so a missing mirror must fail BEFORE any
+        # destructive step -- keeping the manifest and the artifacts for a
+        # retry -- instead of exiting 0 after removing the manifest and
+        # stranding whatever only the sweep could reach. make refreshes
+        # the mirror lazily before every build and clean, so the retry is
+        # one command away.
         repo = self.make_repo(self.tmp, "space repo")
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -241,6 +245,17 @@ class KbuildMTests(unittest.TestCase):
         self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_file())
 
         shutil.rmtree(mirror)
+        missing = self.run_script("unsync", str(mirror), str(real))
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("is missing", missing.stderr)
+        # The cleanup state survived for the retry: neither the ledger nor
+        # the artifact it describes was touched.
+        self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_file())
+        self.assertTrue((real / ".kbuild-sync-manifest").is_file())
+
+        rebuilt = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+        mirror = Path(rebuilt.stdout.strip())
         unsynced = self.run_script("unsync", str(mirror), str(real))
         self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
         self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
@@ -285,7 +300,10 @@ class KbuildMTests(unittest.TestCase):
         self.assertTrue(manifest.is_file())
         recorded = manifest.read_text().split()
         self.assertIn("uvm_bridge/Module.symvers", recorded)
-        self.assertIn("uvm_bridge/nvidia_rs_uvm_bridge.mod.c", recorded)
+        # The failed copy's path stays unrecorded: the ledger covers
+        # exactly the files that landed, so a user file placed at the
+        # failed path is still refused as a collision by the next sync.
+        self.assertNotIn("uvm_bridge/nvidia_rs_uvm_bridge.mod.c", recorded)
 
         # The failed run's ledger is complete enough to clean up: every
         # recorded file is removed even though the sync never succeeded.
@@ -317,8 +335,9 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(synced.returncode, 0, synced.stderr)
 
         # A cp shim that writes only the first 4 bytes of a matching source
-        # and then fails. The staged destination ends ".tmp.<pid>", so the
-        # match carries a trailing wildcard.
+        # and then fails. The staged copy keeps the artifact's name inside
+        # the private staging directory, so the match carries a trailing
+        # wildcard.
         shim_dir = self.tmp / "partial-cp-shim"
         shim_dir.mkdir()
         shim = shim_dir / "cp"
@@ -354,6 +373,9 @@ class KbuildMTests(unittest.TestCase):
         leftovers = [
             p.name for p in (real / "uvm_bridge").iterdir() if ".tmp." in p.name
         ]
+        leftovers += [
+            p.name for p in real.iterdir() if p.name.startswith(".kbuild-sync-stage.")
+        ]
         self.assertEqual(leftovers, [])
 
         # With no destination to preserve, the failed copy leaves nothing.
@@ -365,6 +387,9 @@ class KbuildMTests(unittest.TestCase):
         )
         leftovers = [
             p.name for p in (real / "uvm_bridge").iterdir() if ".tmp." in p.name
+        ]
+        leftovers += [
+            p.name for p in real.iterdir() if p.name.startswith(".kbuild-sync-stage.")
         ]
         self.assertEqual(leftovers, [])
 
@@ -459,9 +484,10 @@ class KbuildMTests(unittest.TestCase):
 
     def test_sync_does_not_copy_when_recording_fails(self):
         # An artifact copied without a manifest entry would be refused as a
-        # collision by the next sync and missed by unsync: the copy must not
-        # run when the record does. A manifest that is a directory blocks the
-        # append for every uid, root included.
+        # collision by the next sync and missed by unsync: the entry is
+        # recorded after the rename, and a failed record takes the published
+        # file back out. A manifest that is a directory blocks the append for
+        # every uid, root included.
         repo = self.make_repo(self.tmp, "space repo")
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -700,6 +726,9 @@ class KbuildMTests(unittest.TestCase):
         synced = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
         self.assertNotEqual(synced.returncode, 0)
         leftovers = list(real.rglob("*.tmp.*"))
+        leftovers += [
+            p for p in real.iterdir() if p.name.startswith(".kbuild-sync-stage.")
+        ]
         self.assertEqual(leftovers, [], f"stranded staged copies: {leftovers}")
 
     def test_mirror_accepts_a_relative_spaced_src(self):
@@ -943,6 +972,155 @@ class KbuildMTests(unittest.TestCase):
             (outside / "uvm_bridge" / "Module.symvers").read_text(),
             "0x1\tsym\tEXPORT\t\n",
         )
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
+    def test_sync_stages_copies_in_a_private_directory(self):
+        # The staged copy used to sit beside its destination under a
+        # guessable "<artifact>.tmp.<pid>" name: in a group-writable output
+        # directory another local account could plant a symlink at that name
+        # and cp would write through it into a target outside the checkout
+        # before the rename ever ran. Staging now happens in an mktemp'd
+        # 0700 directory under a random name that cannot be planted through,
+        # so reopening the staged pathname at cp time cannot reach a file
+        # another account controls. A cp shim records each staged
+        # destination's directory and mode at copy time.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+
+        stage_log = self.tmp / "stage.log"
+        shim_dir = self.tmp / "stage-cp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "cp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'd=${4%/*}\n'
+            f'printf "%s\\n" "$d" >> "{stage_log}"\n'
+            f'printf "%s\\n" "$(stat -c %a -- "$d" 2>/dev/null)" >> "{stage_log}"\n'
+            f'exec "{shutil.which("cp")}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        synced = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        entries = stage_log.read_text().splitlines()
+        self.assertTrue(entries, "the cp shim never ran")
+        self.assertEqual(len(entries) % 2, 0)
+        for directory, mode in zip(entries[0::2], entries[1::2]):
+            self.assertEqual(mode, "700", f"staging directory {directory} is not private")
+            self.assertEqual(str(Path(directory).parent), str(real))
+            self.assertTrue(
+                Path(directory).name.startswith(".kbuild-sync-stage."),
+                f"unexpected staging directory {directory}",
+            )
+        # The batch removed its staging directory on the way out.
+        self.assertEqual(
+            [p.name for p in real.iterdir() if p.name.startswith(".kbuild-sync-stage.")],
+            [],
+        )
+
+    def test_a_failed_publication_does_not_record_ownership(self):
+        # A ledger entry recorded before the copy would survive a failed
+        # publication, and the collision guard reads "recorded" as
+        # ownership: the next sync would then overwrite whatever a user
+        # placed at that path for recovery in the meantime, and unsync
+        # would later remove the replacement. The entry is recorded only
+        # after the rename, so the failed run leaves the path unrecorded
+        # and the next sync still refuses it as a collision.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("mirror artifact\n")
+
+        shim_dir = self.tmp / "failing-cp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "cp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'"{shutil.which("cp")}" "$@"\n'
+            "rc=$?\n"
+            'for a in "$@"; do\n'
+            "    case $a in\n"
+            "    *Module.symvers*) rc=1 ;;\n"
+            "    esac\n"
+            "done\n"
+            "exit $rc\n"
+        )
+        shim.chmod(0o755)
+
+        failed = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(failed.returncode, 0)
+
+        # User recovery places a file at the path the failed run touched.
+        (real / "uvm_bridge" / "Module.symvers").write_text("user recovery\n")
+        refused = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("collide", refused.stderr)
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "user recovery\n"
+        )
+
+    def test_unsync_preserves_a_recorded_path_replaced_by_a_dangling_symlink(self):
+        # -e alone is false for a dangling symlink, so the recorded path
+        # skipped both the digest and the containment check and the
+        # unconditional removal deleted the user's replacement link. The
+        # link now counts as present: its unreadable content fails the
+        # digest check and it is spared like any replacement.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+
+        # The user deletes the artifact and leaves a dangling link behind.
+        (real / "uvm_bridge" / "Module.symvers").unlink()
+        (real / "uvm_bridge" / "Module.symvers").symlink_to(self.tmp / "not-yet")
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertIn("no longer matches", unsynced.stderr)
+        self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_symlink())
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
+    def test_unsync_does_not_prune_a_directory_outside_the_real_tree(self):
+        # The parent-directory rmdir ran even when the recorded file was
+        # absent: under a redirected ancestor, a missing file skipped the
+        # containment check and the rmdir still removed an empty directory
+        # outside the real tree. The prune now follows an actual removal,
+        # whose resolved path the containment check already placed inside.
+        repo = self.make_repo(self.tmp, "space repo")
+        real = repo / "kernel-open"
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/deep/Module.symvers\n"
+        )
+        outside = self.tmp / "redirected-prune"
+        (outside / "deep").mkdir(parents=True)
+        shutil.rmtree(real / "uvm_bridge")
+        (real / "uvm_bridge").symlink_to(outside, target_is_directory=True)
+
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        # The empty directory outside the tree survives the cleanup.
+        self.assertTrue((outside / "deep").is_dir())
         self.assertFalse((real / ".kbuild-sync-manifest").exists())
 
     def test_usage_error_exits_2(self) -> None:

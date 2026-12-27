@@ -44,8 +44,14 @@ modules:
 	$(MAKE) -C "$(ROOT)/src/nvidia" all
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
+	# The audit reads its config through KERNEL_OUTPUT, so the path must
+	# reach it as one word: make's $(realpath) word-splits a spaced path
+	# before any quoting sees it, and the checker would treat the missing
+	# config as empty and silently skip its configuration-dependent
+	# checks. Quote first, then resolve in the shell (the same order
+	# modules_install below uses), and let a failed cd stop the recipe.
 	cd "$(ROOT)" && \
-		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
+		KERNEL_OUTPUT=$$(cd -- $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P) && \
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(nv_rs_require_kbuild_m)
@@ -377,10 +383,12 @@ test-host-adapters:
 	cd "$(ROOT)" && tools/test_pci_bridge.sh
 	cd "$(ROOT)" && mkdir -p target
 	# A CC override is either one executable path -- which may itself contain
-	# spaces -- or a command with arguments (ccache gcc -m64). Quote the whole
-	# value only when it names an executable; otherwise let the shell split it
-	# into command and arguments.
-	cd "$(ROOT)" && pci_cc='$(CC)'; if [ -x "$$pci_cc" ]; then set -- "$$pci_cc"; else set -- $$pci_cc; fi && "$$@" -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
+	# spaces or an apostrophe -- or a command with arguments (ccache gcc -m64).
+	# nv_rs_shell_quote (utils.mk) carries the whole value through the shell
+	# intact; the dispatch then uses it as one command only when it names an
+	# executable, and lets the shell split it into command and arguments
+	# otherwise.
+	cd "$(ROOT)" && pci_cc=$(call nv_rs_shell_quote,$(CC)); if [ -x "$$pci_cc" ]; then set -- "$$pci_cc"; else set -- $$pci_cc; fi && "$$@" -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
 	cd "$(ROOT)" && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.

@@ -232,6 +232,16 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, "expected exactly one pci-fixtures recipe line")
         return lines[0]
 
+    def shell_quote_definition(self):
+        """The production nv_rs_shell_quote line from utils.mk: a recipe
+        extracted into a fixture makefile that does not include utils.mk
+        needs the definition its $(call) resolves through."""
+        return next(
+            line
+            for line in (ROOT / "utils.mk").read_text().splitlines()
+            if line.startswith("nv_rs_shell_quote")
+        )
+
     def test_host_adapter_cc_takes_a_command_or_a_spaced_executable(self):
         # A CC override is either one executable path -- which may itself
         # contain spaces -- or a command with arguments (ccache gcc -m64).
@@ -239,7 +249,10 @@ class KernelMakeFlagsTests(unittest.TestCase):
         # it names an executable, split into command and arguments otherwise.
         recipe = self.pci_fixtures_recipe()
         makefile = self.root / "cc.mk"
-        makefile.write_text(f"ROOT := {self.root}\ncc-test:\n{recipe}\n")
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"ROOT := {self.root}\ncc-test:\n{recipe}\n"
+        )
         (self.root / "target").mkdir(exist_ok=True)
 
         def run(cc):
@@ -257,18 +270,68 @@ class KernelMakeFlagsTests(unittest.TestCase):
             "-std=c11", (self.root / "target" / "pci-fixtures").read_text()
         )
 
+        # An executable path with an apostrophe in it: the quoting must
+        # survive the shell's own quote character, not just spaces.
+        quoted = self.root / "co'mpiler"
+        shutil.copyfile(self.compiler, quoted)
+        quoted.chmod(0o755)
+        done = run(str(quoted))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(
+            "-std=c11", (self.root / "target" / "pci-fixtures").read_text()
+        )
+
         # A command with arguments: the command word carries no space of
         # its own (an executable path with spaces PLUS arguments is the
         # ambiguous form no shell can split), so the split branch runs it
         # with the override's arguments ahead of the recipe's own flags.
+        # The word is relative: the recipe cd's to ROOT first, and an
+        # absolute word would inherit any space in the temporary directory
+        # the fixture runs under -- the ambiguous form this case excludes.
         recorder = self.root / "recorder"
         shutil.copyfile(self.compiler, recorder)
         recorder.chmod(0o755)
-        done = run(f"{recorder} -m64")
+        done = run("./recorder -m64")
         self.assertEqual(done.returncode, 0, done.stderr)
         args = (self.root / "target" / "pci-fixtures").read_text().splitlines()
         self.assertEqual(args[0], "-m64")
         self.assertIn("-std=c11", args)
+
+    def test_audit_receives_a_spaced_kernel_output_path(self):
+        # The modules recipe hands the module audit its KERNEL_OUTPUT: make's
+        # $(realpath) word-splits a spaced path before any quoting sees it,
+        # and the checker would read no config and silently skip its
+        # configuration-dependent checks. The recipe must resolve the path
+        # in the shell, quoted as one word, so the audit sees the directory.
+        lines = (ROOT / "Makefile").read_text().splitlines()
+        hits = [i for i, line in enumerate(lines) if "tools/check_kernel_module.py" in line]
+        self.assertEqual(len(hits), 1, "expected exactly one checker invocation")
+        block = lines[hits[0] - 2 : hits[0] + 1]
+        self.assertTrue(block[0].startswith('\tcd "$(ROOT)"'), block[0])
+        recipe = "\n".join(block)
+
+        checker = self.root / "tools" / "check_kernel_module.py"
+        checker.write_text(
+            "import os, sys\n"
+            "received = os.environ.get('KERNEL_OUTPUT', '')\n"
+            "print(received)\n"
+            "sys.exit(0 if received else 1)\n"
+        )
+        kernel_out = self.root / "kernel output"
+        kernel_out.mkdir()
+        makefile = self.root / "audit.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"ROOT := {self.root}\naudit:\n{recipe}\n"
+        )
+
+        done = subprocess.run(
+            ["make", "-s", "-f", str(makefile), "audit", f"KERNEL_OUTPUT={kernel_out}"],
+            env=self.env, capture_output=True, text=True, check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), str(kernel_out.resolve()))
 
 
 if __name__ == "__main__":

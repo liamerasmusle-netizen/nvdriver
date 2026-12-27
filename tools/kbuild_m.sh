@@ -288,23 +288,33 @@ sync)
 	# The manifest lives in the real tree, next to the copies it describes:
 	# unsync then cleans the checkout even when the mirror is gone, instead
 	# of depending on a ledger that lives only in the temporary mirror.
-	# Each entry is recorded before its copy runs, so a sync that fails
-	# mid-way still leaves a ledger covering every file that landed and
-	# unsync removes it. An artifact whose recording fails is not copied: an
-	# unrecorded copy would be refused as a collision by the next sync and
-	# missed by unsync. An entry is "<cksum field><TAB><relative path>":
-	# unsync removes a recorded path only while its content still matches
-	# the recorded digest, so a user file that replaced a build output
-	# survives the clean.
+	# Each entry is recorded only AFTER its rename published the artifact,
+	# so the ledger covers exactly the files that landed. Recording before
+	# the copy would leave a failed publication's path recorded, and the
+	# collision guard reads "recorded" as ownership: the next sync would
+	# then overwrite whatever a user placed at that path for recovery in
+	# the meantime. An entry whose recording fails after the publish takes
+	# the published file back out: an unrecorded copy would be refused as
+	# a collision by the next sync and missed by unsync. An entry is
+	# "<cksum field><TAB><relative path>": unsync removes a recorded path
+	# only while its content still matches the recorded digest, so a user
+	# file that replaced a build output survives the clean.
 	#
-	# A copy is staged beside its destination and published by rename: cp
+	# A copy is staged in a private directory and published by rename: cp
 	# can fail halfway (a full filesystem, RLIMIT_FSIZE) and leave a
 	# truncated destination whose digest never matches the recorded one --
 	# unsync would read it as a user replacement and strand it. Staged, a
-	# failed copy removes its temp and leaves the destination absent (or
-	# holding the previous run's published artifact); only a completed copy
-	# reaches the final path. The temp name carries the pid, so the two
-	# bridge syncs running under make -j never share one.
+	# failed copy removes its stage file and leaves the destination absent
+	# (or holding the previous run's published artifact); only a completed
+	# copy reaches the final path. The staging directory is mktemp'd inside
+	# the real tree -- 0700, randomly named, created exclusively -- because
+	# a guessable "<artifact>.tmp.<pid>" name beside a group-writable
+	# destination could be planted as a symlink and cp would write through
+	# it into a target outside the checkout. Inside the private directory
+	# the staged pathname cannot be swapped by another account, so
+	# reopening it at cp time is equivalent to holding the opened file,
+	# and the real tree keeps the publish a same-filesystem rename. The two
+	# bridge syncs running under make -j each get their own directory.
 	#
 	# The manifest is created before the copies, not by them: a fresh
 	# mirror holds only symlinks and bridge directories, the copy loop
@@ -323,10 +333,10 @@ sync)
 	# after it (a directory swapped between the two checks must not become
 	# the publication path).
 	#
-	# A signal that lands mid-copy would strand the staged file in the real
-	# tree -- neither a later sync nor unsync removes a leftover staged
-	# name -- so the trap removes it and fails the batch. SIGKILL cannot be
-	# trapped; such a leftover is inert and carries no ownership.
+	# A signal that lands mid-copy would strand the staging directory in
+	# the real tree -- neither a later sync nor unsync removes a leftover
+	# staged name -- so the trap removes it and fails the batch. SIGKILL
+	# cannot be trapped; such a leftover is inert and carries no ownership.
 	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_REAL_DIR="$real_dir" NV_RS_SYNC_MANIFEST="$manifest" \
 		find . -type f ! -name "$manifest" \
 		-exec sh -c 'inside_real() {
@@ -335,32 +345,41 @@ sync)
 			esac
 			return 1
 		}
-			tmp=
-			trap "rm -f -- \"\$tmp\" 2>/dev/null; exit 1" HUP INT TERM
+			stage=$(mktemp -d "$NV_RS_SYNC_REAL/.kbuild-sync-stage.XXXXXX" 2>/dev/null)
+			if [ -z "$stage" ]; then
+				echo "kbuild_m.sh: failed to create a staging directory under $NV_RS_SYNC_REAL" >&2
+				exit 1
+			fi
+			trap "rm -rf -- \"\$stage\" 2>/dev/null" EXIT
+			trap "exit 1" HUP INT TERM
 			rc=0; for f do
 			rel=${f#./}
 			out=$(cksum <"$f" 2>/dev/null) || out=
-			if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
-				d=${rel%/*}
-				[ "$d" = "$rel" ] && d=.
-				gp="$NV_RS_SYNC_REAL/$d"
-				while [ ! -e "$gp" ] && [ ! -L "$gp" ]; do
-					gp=${gp%/*}
-					[ -n "$gp" ] || gp=/
-				done
-				if ! inside_real "$gp" || ! mkdir -p -- "$NV_RS_SYNC_REAL/$d" || ! inside_real "$NV_RS_SYNC_REAL/$d"; then
-					echo "kbuild_m.sh: $NV_RS_SYNC_REAL/$d resolves outside the real tree; not publishing $rel" >&2
-					rc=1
-					continue
-				fi
-				tmp="$NV_RS_SYNC_REAL/$rel.tmp.$$"
-				if cp -p -- "$f" "$tmp" && mv -Tf -- "$tmp" "$NV_RS_SYNC_REAL/$rel"; then
+			d=${rel%/*}
+			[ "$d" = "$rel" ] && d=.
+			gp="$NV_RS_SYNC_REAL/$d"
+			while [ ! -e "$gp" ] && [ ! -L "$gp" ]; do
+				gp=${gp%/*}
+				[ -n "$gp" ] || gp=/
+			done
+			if ! inside_real "$gp" || ! mkdir -p -- "$NV_RS_SYNC_REAL/$d" || ! inside_real "$NV_RS_SYNC_REAL/$d"; then
+				echo "kbuild_m.sh: $NV_RS_SYNC_REAL/$d resolves outside the real tree; not publishing $rel" >&2
+				rc=1
+				continue
+			fi
+			if cp -p -- "$f" "$stage/${rel##*/}" && mv -Tf -- "$stage/${rel##*/}" "$NV_RS_SYNC_REAL/$rel"; then
+				if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
 					:
 				else
-					rm -f -- "$tmp"
+					# Published but unrecorded: the next sync would refuse
+					# the path as a collision and unsync would miss the
+					# file, so take the copy back and fail the batch.
+					rm -f -- "$NV_RS_SYNC_REAL/$rel"
+					echo "kbuild_m.sh: published $rel but could not record it; removed the copy again" >&2
 					rc=1
 				fi
 			else
+				rm -f -- "$stage/${rel##*/}"
 				rc=1
 			fi
 			done
@@ -390,16 +409,27 @@ unsync)
 	if [ "$dst" = "$real" ]; then
 		exit 0
 	fi
+	# The sweep below reaches the checkout's artifacts through the mirror's
+	# links; without the mirror it cannot run at all, and a cleanup that
+	# skips it while removing the manifest would strand whatever the sweep
+	# was the only record of. Fail before any destructive step -- manifest,
+	# keep ledger or file removal -- so the cleanup state stays intact for
+	# a retry. make recreates the mirror on every build and clean, so only
+	# a direct invocation with a missing mirror reaches this.
+	if [ ! -d "$dst" ]; then
+		echo "kbuild_m.sh: mirror $dst is missing; leaving $real/$manifest and its artifacts in place for a retry" >&2
+		exit 1
+	fi
 	# The physical real tree: the manifest loop below checks recorded paths
 	# against it, and the sweep receives it as its containment root.
 	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
-	# The manifest lives in the real tree (see sync), so removal is driven by
-	# the ledger beside the copies even when the mirror was wiped. A recorded
-	# path is removed only while its content still matches the digest sync
-	# recorded; a file that no longer matches was replaced after the sync and
-	# is left in place with a warning. The keep list carries each such verdict
-	# into the clean sweep below, which would otherwise reach the same files
-	# through the mirror's links and delete them.
+	# The manifest lives in the real tree (see sync), so removal is driven
+	# by the ledger beside the copies rather than by the mirror's state. A
+	# recorded path is removed only while its content still matches the
+	# digest sync recorded; a file that no longer matches was replaced after
+	# the sync and is left in place with a warning. The keep list carries
+	# each such verdict into the clean sweep below, which would otherwise
+	# reach the same files through the mirror's links and delete them.
 	#
 	# The keep list lives in a private 0700 directory under a validated base
 	# -- the same ownership and permission checks mirror runs -- so another
@@ -435,7 +465,12 @@ unsync)
 			sum=${line%%	*}
 			f=${line#*	}
 			[ -n "$f" ] || continue
-			if [ -e "$real/$f" ]; then
+			# A dangling symlink counts as present: -e alone is false
+			# for it, and an unchecked removal below would delete the
+			# user's replacement link without ever reading it. The link
+			# then fails the digest check and is spared like any
+			# replacement.
+			if [ -e "$real/$f" ] || [ -L "$real/$f" ]; then
 				out=$(cksum <"$real/$f" 2>/dev/null) || out=
 				# Where the recorded path resolves NOW: the verdict
 				# below and the keep-list entry both speak of the
@@ -463,13 +498,18 @@ unsync)
 					continue
 					;;
 				esac
+				rm -f "$real/$f"
+				# Drop the parent directory only when this run actually
+				# removed a file from it (scoped, unlike a blanket
+				# empty-dir sweep): an absent recorded path under a
+				# redirected ancestor would otherwise rmdir an empty
+				# directory outside the real tree. The removed file's
+				# resolved path is inside the tree, so the parent it
+				# hangs from resolves inside it too.
+				d=${f%/*}
+				[ "$d" = "$f" ] && d=.
+				rmdir "$real/$d" >/dev/null 2>&1 || :
 			fi
-			rm -f "$real/$f"
-			# Drop the parent directory only when the synced artifacts
-			# were all it held (scoped, unlike a blanket empty-dir sweep).
-			d=${f%/*}
-			[ "$d" = "$f" ] && d=.
-			rmdir "$real/$d" >/dev/null 2>&1 || :
 		done <"$real/$manifest"
 	fi
 	# Persist this run's verdicts for later cleanups, dropping entries whose
@@ -491,8 +531,13 @@ unsync)
 "
 	done <"$keep"
 	if [ -n "$new_keep" ]; then
-		persist_tmp="$persist.tmp.$$"
-		if printf '%s' "$new_keep" >"$persist_tmp" && mv -Tf -- "$persist_tmp" "$persist"; then
+		# mktemp creates the staged ledger exclusively under a random
+		# name: a guessable "<persist>.tmp.<pid>" beside a group-writable
+		# checkout root could be planted as a symlink and the write below
+		# would follow it into a target outside the tree. The staged file
+		# keeps mktemp's 0600; only the builder reads the ledger.
+		persist_tmp=$(mktemp "$persist.XXXXXX" 2>/dev/null)
+		if [ -n "$persist_tmp" ] && printf '%s' "$new_keep" >"$persist_tmp" && mv -Tf -- "$persist_tmp" "$persist"; then
 			:
 		else
 			rm -f -- "$persist_tmp"
