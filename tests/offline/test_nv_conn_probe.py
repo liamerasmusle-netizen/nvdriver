@@ -5,14 +5,18 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools" / "nv_conn_probe.c"
-DRM_INC = Path("/usr/include/drm")
+if str(ROOT / "tests" / "vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests" / "vm"))
+from cc_helper import cc_cmd  # noqa: E402
 
 MOCK_C = r"""
 #define _GNU_SOURCE
@@ -104,21 +108,63 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
 """
 
 
+def _resolve_compiler() -> list[str] | None:
+    argv = cc_cmd()
+    if not argv:
+        return None
+    exe = argv[0]
+    if shutil.which(exe) or (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+        return argv
+    return None
+
+
+def _resolve_drm_cflags(compiler: list[str]) -> list[str] | None:
+    candidates: list[list[str]] = []
+    if shutil.which("pkg-config"):
+        pc = subprocess.run(
+            ["pkg-config", "--cflags", "libdrm"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if pc.returncode == 0:
+            candidates.append(shlex.split(pc.stdout))
+    candidates.append([])
+    candidates.append(["-I/usr/include/drm"])
+    probe_src = "#include <drm.h>\n#include <drm_mode.h>\n"
+    for flags in candidates:
+        res = subprocess.run(
+            [*compiler, *flags, "-E", "-x", "c", "-"],
+            input=probe_src,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return flags
+    return None
+
+
+_CC = _resolve_compiler()
+_DRM_CFLAGS = _resolve_drm_cflags(_CC) if _CC is not None else None
+
+
 def _build_probe(tmpdir: Path) -> Path:
+    assert _CC is not None and _DRM_CFLAGS is not None
     mock_c = tmpdir / "mock.c"
     exe = tmpdir / "nv_conn_probe"
     mock_c.write_text(MOCK_C, encoding="utf-8")
-    cc = os.environ.get("CC", "cc")
     subprocess.run(
         [
-            cc,
+            *_CC,
             "-O2",
             "-Wall",
             "-Wextra",
             "-Wshadow",
             "-Werror",
-            "-I",
-            str(DRM_INC),
+            *_DRM_CFLAGS,
             "-Wl,--wrap=open",
             "-Wl,--wrap=ioctl",
             str(SOURCE),
@@ -132,8 +178,8 @@ def _build_probe(tmpdir: Path) -> Path:
     return exe
 
 
-@unittest.skipUnless(shutil.which("cc") and (DRM_INC / "drm.h").is_file(),
-                     "needs a C compiler and /usr/include/drm/drm.h")
+@unittest.skipUnless(_CC is not None and _DRM_CFLAGS is not None,
+                     "needs a C compiler and DRM UAPI headers (drm.h, drm_mode.h)")
 class NvConnProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
