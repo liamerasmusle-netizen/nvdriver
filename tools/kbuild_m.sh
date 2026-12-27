@@ -92,12 +92,18 @@ mirror)
 	# below them: in a group/other-writable directory WITHOUT the sticky bit,
 	# another local account can rename $parent (or the base itself) after the
 	# ownership checks below pass and plant its own kernel-open for kbuild to
-	# read as the builder. A sticky directory (/tmp) only lets an account
-	# rename its own entries, so it is safe at any mode. An unsafe chain
-	# falls back to /tmp, exactly like a spaced one.
+	# read as the builder. Ownership alone opens the same hole: an account
+	# always has write access to the directories it owns, whatever their mode
+	# or sticky bit, so an ancestor owned by anyone other than the builder or
+	# root can rename $parent too -- the sticky bit only shields the entries
+	# of a directory the builder or root owns. Only the builder or root may
+	# own the chain; a group/other-writable, non-sticky directory is unsafe
+	# at any owner. An unsafe chain falls back to /tmp, exactly like a spaced
+	# one.
 	d=$base
 	while :; do
-		if [ -n "$(find "$d" -maxdepth 0 \( -perm -g+w -o -perm -o+w \) ! -perm -1000 2>/dev/null)" ]; then
+		if [ -n "$(find "$d" -maxdepth 0 \( -perm -g+w -o -perm -o+w \) ! -perm -1000 2>/dev/null)" ] \
+			|| [ -z "$(find "$d" -maxdepth 0 \( -uid "$uid" -o -uid 0 \) 2>/dev/null)" ]; then
 			base=/tmp
 			break
 		fi
@@ -252,13 +258,22 @@ sync)
 	# unsync then cleans the checkout even when the mirror is gone, instead
 	# of depending on a ledger that lives only in the temporary mirror.
 	# Each entry is recorded before its copy runs, so a sync that fails
-	# mid-way still leaves a ledger covering every file that landed (or
-	# landed only partially) and unsync removes it. An artifact whose
-	# recording fails is not copied: an unrecorded copy would be refused
-	# as a collision by the next sync and missed by unsync. An entry is
-	# "<cksum field><TAB><relative path>": unsync removes a recorded path
-	# only while its content still matches the recorded digest, so a user
-	# file that replaced a build output survives the clean.
+	# mid-way still leaves a ledger covering every file that landed and
+	# unsync removes it. An artifact whose recording fails is not copied: an
+	# unrecorded copy would be refused as a collision by the next sync and
+	# missed by unsync. An entry is "<cksum field><TAB><relative path>":
+	# unsync removes a recorded path only while its content still matches
+	# the recorded digest, so a user file that replaced a build output
+	# survives the clean.
+	#
+	# A copy is staged beside its destination and published by rename: cp
+	# can fail halfway (a full filesystem, RLIMIT_FSIZE) and leave a
+	# truncated destination whose digest never matches the recorded one --
+	# unsync would read it as a user replacement and strand it. Staged, a
+	# failed copy removes its temp and leaves the destination absent (or
+	# holding the previous run's published artifact); only a completed copy
+	# reaches the final path. The temp name carries the pid, so the two
+	# bridge syncs running under make -j never share one.
 	#
 	# The manifest is created before the copies, not by them: a fresh
 	# mirror holds only symlinks and bridge directories, the copy loop
@@ -268,9 +283,19 @@ sync)
 	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_MANIFEST="$manifest" \
 		find . -type f ! -name "$manifest" \
 		-exec sh -c 'rc=0; for f do
+			rel=${f#./}
 			out=$(cksum <"$f" 2>/dev/null) || out=
-			if printf "%s\t%s\n" "${out%%[!0-9]*}" "${f#./}" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
-				cp -p --parents "$f" "$NV_RS_SYNC_REAL/" || rc=1
+			if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
+				d=${rel%/*}
+				[ "$d" = "$rel" ] && d=.
+				mkdir -p -- "$NV_RS_SYNC_REAL/$d" || rc=1
+				tmp="$NV_RS_SYNC_REAL/$rel.tmp.$$"
+				if cp -p -- "$f" "$tmp" && mv -Tf -- "$tmp" "$NV_RS_SYNC_REAL/$rel"; then
+					:
+				else
+					rm -f -- "$tmp"
+					rc=1
+				fi
 			else
 				rc=1
 			fi
@@ -295,7 +320,10 @@ unsync)
 	# the ledger beside the copies even when the mirror was wiped. A recorded
 	# path is removed only while its content still matches the digest sync
 	# recorded; a file that no longer matches was replaced after the sync and
-	# is left in place with a warning.
+	# is left in place with a warning. The keep list carries each such verdict
+	# into the clean sweep below, which would otherwise reach the same files
+	# through the mirror's links and delete them.
+	keep=$(mktemp "${TMPDIR:-/tmp}/kbuild-unsync-keep.XXXXXX" 2>/dev/null) || keep=
 	if [ -f "$real/$manifest" ]; then
 		while IFS= read -r line; do
 			[ -n "$line" ] || continue
@@ -306,6 +334,12 @@ unsync)
 				out=$(cksum <"$real/$f" 2>/dev/null) || out=
 				if [ "${out%%[!0-9]*}" != "$sum" ]; then
 					echo "kbuild_m.sh: $real/$f no longer matches the recorded artifact; leaving it in place" >&2
+					if [ -n "$keep" ]; then
+						kr=$(readlink -f -- "$real/$f" 2>/dev/null) || kr=
+						if [ -n "$kr" ]; then
+							printf '%s\n' "$kr" >>"$keep"
+						fi
+					fi
 					continue
 				fi
 			fi
@@ -332,7 +366,17 @@ unsync)
 	# moved mid-life) makes find complain without proving the sweep wrong, and
 	# kbuild's own find has already removed everything reachable -- at worst a
 	# failed sweep leaves what an un-swept clean leaves today.
-	(cd "$dst" && find -L . \
+	#
+	# A symlink is only followed to a removable target when the target lives
+	# inside the real tree: the mirror's own entries link back into it, but a
+	# checkout can also carry artifact-named symlinks pointing at anything
+	# (shared.o into a scratch directory), and rm on the resolved target would
+	# delete files nobody mirrored. Replaced artifacts -- the paths the
+	# manifest loop just spared via the keep list -- are skipped here too, so
+	# the sweep cannot undo the digest verdict by reaching the file through
+	# the mirror's links.
+	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
+	(cd "$dst" && NV_RS_UNSYNC_REAL="$real_dir" NV_RS_UNSYNC_KEEP="$keep" find -L . \
 		\( -name '*.[aios]' -o -name '*.rsi' -o -name '*.ko' -o -name '.*.cmd' \
 		-o -name '.depcheck.mk*' \
 		-o -name '*.ko.*' -o -name '*.o.thinlto.bc' \
@@ -351,15 +395,28 @@ unsync)
 		-o -name '*.long-type-*.txt' \
 		-o -name '*.header-check' \
 		\) -type f -exec sh -c 'for p do
+			# A root-level entry can be a link back into the real tree (a
+			# checkout built before it moved to a spaced path): rm on the
+			# link would unlink the link and leave the real artifact
+			# behind, so decide on the resolved target instead.
+			r=$(readlink -f -- "$p" 2>/dev/null) || r=
+			[ -n "$r" ] || continue
 			if [ -L "$p" ]; then
-				# A root-level entry is a link back into the real tree (a
-				# checkout built before it moved to a spaced path): rm on
-				# the link would unlink the link and leave the real
-				# artifact behind, so remove the resolved target instead.
-				p=$(readlink -f -- "$p" 2>/dev/null) || p=
+				case $r in
+				"$NV_RS_UNSYNC_REAL"/*) ;;
+				*) continue ;;
+				esac
 			fi
-			[ -n "$p" ] && [ -f "$p" ] && rm -f -- "$p"
+			if [ -n "$NV_RS_UNSYNC_KEEP" ] && [ -f "$NV_RS_UNSYNC_KEEP" ]; then
+				if grep -Fxq -- "$r" "$NV_RS_UNSYNC_KEEP"; then
+					continue
+				fi
+			fi
+			[ -f "$r" ] && rm -f -- "$r"
 		done' _ {} +) || :
+	if [ -n "$keep" ]; then
+		rm -f -- "$keep"
+	fi
 	;;
 
 *)

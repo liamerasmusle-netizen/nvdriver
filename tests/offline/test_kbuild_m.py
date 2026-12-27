@@ -266,7 +266,7 @@ class KbuildMTests(unittest.TestCase):
             "rc=$?\n"
             'for a in "$@"; do\n'
             "    case $a in\n"
-            "    *nvidia_rs_uvm_bridge.mod.c) rc=1 ;;\n"
+            "    *nvidia_rs_uvm_bridge.mod.c*) rc=1 ;;\n"
             "    esac\n"
             "done\n"
             "exit $rc\n"
@@ -288,6 +288,82 @@ class KbuildMTests(unittest.TestCase):
         self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
         self.assertFalse((real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").exists())
         self.assertFalse(manifest.exists())
+
+    def test_sync_stages_copies_so_a_failed_copy_leaves_no_partial(self):
+        # A cp that fails halfway (RLIMIT_FSIZE, a full disk) must not leave a
+        # truncated destination behind: the manifest records the SOURCE digest,
+        # so unsync reads the partial as a user replacement and keeps it, and
+        # the next sync refuses it as an unrecorded collision. Copies are
+        # staged beside their destination and published with mv; a failed copy
+        # removes its stage and the previous content stands.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        mod_c = mirror / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c"
+        mod_c.write_text("// first build\n")
+
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+
+        # A cp shim that writes only the first 4 bytes of a matching source
+        # and then fails. The staged destination ends ".tmp.<pid>", so the
+        # match carries a trailing wildcard.
+        shim_dir = self.tmp / "partial-cp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "cp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'prev=\n'
+            'last=\n'
+            'for a in "$@"; do\n'
+            "    prev=$last\n"
+            "    last=$a\n"
+            "done\n"
+            "case $last in\n"
+            "    *nvidia_rs_uvm_bridge.mod.c*)\n"
+            '        head -c 4 -- "$prev" >"$last"\n'
+            "        exit 1\n"
+            "        ;;\n"
+            "esac\n"
+            f'exec "{shutil.which("cp")}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        mod_c.write_text("// second build, longer than the truncation\n")
+        failed = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(failed.returncode, 0)
+        # The published file still holds the previous successful copy.
+        self.assertEqual(
+            (real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").read_text(),
+            "// first build\n",
+        )
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "0x1\tsym\tEXPORT\t\n"
+        )
+        leftovers = [
+            p.name for p in (real / "uvm_bridge").iterdir() if ".tmp." in p.name
+        ]
+        self.assertEqual(leftovers, [])
+
+        # With no destination to preserve, the failed copy leaves nothing.
+        (real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").unlink()
+        failed = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(
+            (real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").exists()
+        )
+        leftovers = [
+            p.name for p in (real / "uvm_bridge").iterdir() if ".tmp." in p.name
+        ]
+        self.assertEqual(leftovers, [])
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
 
     def test_mirror_succeeds_under_a_permissive_umask(self):
         # mkdir applies the umask, so under umask 0002 a default mkdir would
@@ -412,6 +488,49 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(mirror.parent.parent, Path("/tmp"))
         shutil.rmtree(mirror.parent, ignore_errors=True)
 
+    def test_mirror_falls_back_when_an_ancestor_is_foreign_owned(self) -> None:
+        # Ownership alone opens the rename hole that the mode bits do not:
+        # an account can always write to the directories it owns, sticky bit
+        # or not, so an ancestor owned by anyone other than the builder or
+        # root must fall the chain back to /tmp like an unsafe mode does.
+        # A find shim reports the test TMPDIR as foreign-owned (empty output
+        # from the -uid probe) since chown needs root.
+        repo = self.make_repo(self.tmp, "space repo")
+        control = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(control.returncode, 0, control.stderr)
+        control_mirror = Path(control.stdout.strip())
+        self.assertEqual(control_mirror.parent.parent, self.tmpdir)
+        shutil.rmtree(control_mirror.parent, ignore_errors=True)
+
+        shim_dir = self.tmp / "find-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "find"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "{self.tmpdir}" ]; then\n'
+            '    for a in "$@"; do\n'
+            '        if [ "$a" = "-uid" ]; then\n'
+            "            exit 0\n"
+            "        fi\n"
+            "    done\n"
+            "fi\n"
+            f'exec "{shutil.which("find")}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        result = self.run_script(
+            "mirror",
+            str(repo / "kernel-open"),
+            "uvm_bridge",
+            tmpdir=str(self.tmpdir),
+            path=str(shim_dir),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.assertNotIn(" ", str(mirror))
+        self.assertEqual(mirror.parent.parent, Path("/tmp"))
+        shutil.rmtree(mirror.parent, ignore_errors=True)
+
     def test_sync_refuses_a_destination_symlink(self):
         # cp writes through a destination symlink and would clobber its
         # target while the manifest records the link. The link is refused
@@ -460,6 +579,31 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
         self.assertEqual(artifact.read_text(), "user-authored replacement\n")
 
+    def test_unsync_sweep_spares_a_replaced_artifact(self):
+        # The digest verdict only guards the manifest loop: the clean sweep
+        # reaches the same path through the mirror's link and would delete
+        # the user's replacement anyway. The paths the manifest loop spares
+        # are carried into the sweep as a keep list.
+        repo = self.make_repo(self.tmp, "space repo")
+        real = repo / "kernel-open"
+        artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
+        artifact.write_text("user-authored replacement\n")
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
+        )
+
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        self.assertTrue((mirror / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko").is_symlink())
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertIn("no longer matches", unsynced.stderr)
+        self.assertEqual(artifact.read_text(), "user-authored replacement\n")
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
     def test_unsync_sweeps_real_outputs_behind_root_symlinks(self):
         # A checkout built before it moved to a spaced path has root-level
         # artifacts that the mirror links. rm on the mirror's link would
@@ -479,6 +623,31 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
         for name in ("nvidia_rs.ko", "nvidia_rs.mod.S"):
             self.assertFalse((real / name).exists(), f"{name} survived the sweep")
+
+    def test_unsync_sweep_leaves_a_checkout_symlink_pointing_outside(self):
+        # Not every artifact-named symlink points back into the real tree:
+        # a checkout can carry one into a scratch directory. Resolving and
+        # removing the target would delete a file nobody mirrored, so only
+        # links resolving inside the real tree are followed.
+        repo = self.make_repo(self.tmp, "space repo")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        external = outside / "external"
+        external.write_text("owned by someone else\n")
+        nvidia = repo / "kernel-open" / "nvidia"
+        (nvidia / "shared.o").symlink_to(external)
+        (nvidia / "nvidia_rs.o").write_text("artifact\n")
+
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        unsynced = self.run_script("unsync", str(mirror), str(repo / "kernel-open"))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertEqual(external.read_text(), "owned by someone else\n")
+        self.assertTrue((nvidia / "shared.o").is_symlink())
+        self.assertFalse((nvidia / "nvidia_rs.o").exists())
 
     def test_mirror_refuses_a_group_or_other_writable_directory(self):
         # The mirror name is predictable, so a foreign account could pre-create
