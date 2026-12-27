@@ -142,7 +142,7 @@ endif
 export VGX_BUILD VGX_KVM_BUILD VGX_DEVICE_VM_BUILD
 RUST_RECEIPT_DIR ?= $(ROOT)/target/build-product
 RUST_BUILD_PRODUCT_RECEIPT ?= $(RUST_RECEIPT_DIR)/config.json
-RUST_BUILD_PRODUCT_FLAGS := $(shell VGX_BUILD=$(call nv_rs_shell_quote,$(VGX_BUILD)) VGX_KVM_BUILD=$(call nv_rs_shell_quote,$(VGX_KVM_BUILD)) VGX_DEVICE_VM_BUILD=$(call nv_rs_shell_quote,$(VGX_DEVICE_VM_BUILD)) python3 $(ROOT)/tools/timer-timeout-build-product.py --receipt $(RUST_BUILD_PRODUCT_RECEIPT))
+RUST_BUILD_PRODUCT_FLAGS := $(shell VGX_BUILD=$(call nv_rs_shell_quote,$(VGX_BUILD)) VGX_KVM_BUILD=$(call nv_rs_shell_quote,$(VGX_KVM_BUILD)) VGX_DEVICE_VM_BUILD=$(call nv_rs_shell_quote,$(VGX_DEVICE_VM_BUILD)) python3 "$(ROOT)/tools/timer-timeout-build-product.py" --receipt "$(RUST_BUILD_PRODUCT_RECEIPT)")
 ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
@@ -165,19 +165,19 @@ endif
 RUST_CALL_PADDING_RECEIPT ?= $(RUST_RECEIPT_DIR)/call-padding.txt
 RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
 ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))
-ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
+ifneq ($(shell mkdir -p "$$(dirname -- $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)))" && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
 $(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
 endif
 endif
 RUST_FLAGS_RECEIPT ?= $(RUST_RECEIPT_DIR)/rust-flags.txt
 RUSTC_VERSION_STATE := $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && $(call nv_rs_shell_quote,$(RUSTC)) -vV 2>/dev/null | tr '\n' ' ')
 RUST_FLAGS_STATE := $(RUSTC_VERSION_STATE) $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS)
-ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p "$$(dirname -- $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)))" && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust flags receipt $(RUST_FLAGS_RECEIPT))
 endif
 RUST_BINUTILS_RECEIPT ?= $(RUST_RECEIPT_DIR)/binutils.txt
 RUST_BINUTILS_STATE := $(shell for tool in $(call nv_rs_shell_quote,$(AR)) $(call nv_rs_shell_quote,$(NM)) $(call nv_rs_shell_quote,$(LD)) $(call nv_rs_shell_quote,$(OBJCOPY)); do p=$$(command -v "$$tool" 2>/dev/null || printf '%s' "$$tool"); v=$$("$$tool" --version 2>&1 | head -n 1); printf '%s=%s|%s;' "$$tool" "$$p" "$$v"; done)
-ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_BINUTILS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) > $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) && echo ok)),ok)
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p "$$(dirname -- $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)))" && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) > $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust binutils receipt $(RUST_BINUTILS_RECEIPT))
 endif
 # Per-configuration content keys isolate shared rlibs and audit intermediates
@@ -204,12 +204,16 @@ ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
 # The configuration key above already includes the compiler and target flags.
 NV_RS_ARM_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot
 NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
-RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
+# Single-quote the sysroot path: RUST_KERNEL_FLAGS reaches recipes unquoted, so
+# a spaced repository path must stay one shell word for rustc --sysroot.
+RUST_KERNEL_FLAGS += --sysroot='$(NV_RS_ARM_SYSROOT)'
 # Build in a private directory so stale archives cannot enter this sysroot.
 # Enough codegen units keep the weak C builtins in separable archive members
 # for prepare_kernel_archive.py. Never change rustup's installed libraries.
 NV_RS_ARM_SYSROOT_READY := $(NV_RS_ARM_SYSROOT)/.ready
-$(NV_RS_ARM_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
+# Rule targets and prerequisites are make filenames (see ROOT_ESC in the
+# top-level Makefile): escape spaces so a spaced repository path stays whole.
+$(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY)): $(call nv_rs_make_escape,$(ROOT))/utils.mk $(call nv_rs_make_escape,$(ROOT))/rust-toolchain.toml $(call nv_rs_make_escape,$(ROOT))/Cargo.lock
 	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
 	tmp=$$(mktemp -d "$(RUST_KERNEL_RLIB_DIR)/std.XXXXXXXX"); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -230,10 +234,12 @@ endif
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
 ifeq ($(RUST_RECEIPT_DIR),$(ROOT)/target/build-product)
-$(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
-$(ROOT)/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
+# .EXTRA_PREREQS values are prerequisite words like any other: escape the
+# spaces in both the targets and the receipt paths below.
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_abi.rlib \
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_core.rlib \
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(call nv_rs_make_escape,$(RUST_BUILD_PRODUCT_RECEIPT)) $(call nv_rs_make_escape,$(RUST_CALL_PADDING_RECEIPT)) $(call nv_rs_make_escape,$(RUST_FLAGS_RECEIPT))
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(call nv_rs_make_escape,$(RUST_BINUTILS_RECEIPT))
 endif
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

@@ -1,5 +1,14 @@
 # The EDU guest must obey the same target-kernel code generation contract.
-override ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
+# make splits MAKEFILE_LIST into words on plain spaces, so dir/lastword shred a
+# -f path that contains spaces (build_guest_test.sh passes this file's absolute
+# path); patsubst matches within each word and reassembles the remainder.
+override ROOT := $(patsubst %/tools/vm/guest_rust.mk,%,$(MAKEFILE_LIST))
+# Space escaping for make's filename contexts (the include directive below):
+# the same definition as in the top-level Makefile, repeated here because this
+# file's own include line needs it before utils.mk loads (as in src/nvidia/Makefile).
+nv_rs_make_space := $(empty) $(empty)
+nv_rs_make_escape = $(subst $(nv_rs_make_space),\$(nv_rs_make_space),$(1))
+ROOT_ESC := $(call nv_rs_make_escape,$(ROOT))
 override OUT := $(ROOT)/target/vm-module
 .DEFAULT_GOAL := flags
 # EDU tests use the native product and the target kernel mitigation policy.
@@ -34,7 +43,7 @@ endif
 ifneq ($(origin RUSTC),undefined)
 override RUSTC := $(value RUSTC)
 endif
-include $(ROOT)/utils.mk
+include $(ROOT_ESC)/utils.mk
 export RUSTC
 
 override RUST_GUEST_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) \
