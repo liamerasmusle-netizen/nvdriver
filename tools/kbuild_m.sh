@@ -231,12 +231,23 @@ sync)
 	# of depending on a ledger that lives only in the temporary mirror.
 	# Each name is recorded before its copy runs, so a sync that fails
 	# mid-way still leaves a ledger covering every file that landed (or
-	# landed only partially) and unsync removes it.
+	# landed only partially) and unsync removes it. An artifact whose
+	# recording fails is not copied: an unrecorded copy would be refused
+	# as a collision by the next sync and missed by unsync.
+	#
+	# The manifest is created before the copies, not by them: a fresh
+	# mirror holds only symlinks and bridge directories, the copy loop
+	# then never runs, and the sort below must still see the file. touch
+	# never truncates the previous run's entries.
+	touch "$real/$manifest"
 	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_MANIFEST="$manifest" \
 		find . -type f ! -name "$manifest" \
 		-exec sh -c 'rc=0; for f do
-			printf "%s\n" "${f#./}" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"
-			cp -p --parents "$f" "$NV_RS_SYNC_REAL/" || rc=1
+			if printf "%s\n" "${f#./}" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
+				cp -p --parents "$f" "$NV_RS_SYNC_REAL/" || rc=1
+			else
+				rc=1
+			fi
 		done; exit $rc' _ {} +) || {
 		echo "kbuild_m.sh: failed to copy mirror artifacts into $real (the manifest records what landed; unsync removes it)" >&2
 		exit 1

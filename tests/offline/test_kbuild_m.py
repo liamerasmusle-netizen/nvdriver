@@ -349,6 +349,44 @@ class KbuildMTests(unittest.TestCase):
             (real / "uvm_bridge" / "Module.symvers").read_text(), "mirror artifact\n"
         )
 
+    def test_sync_with_no_artifacts_succeeds(self):
+        # A fresh mirror holds only symlinks and bridge directories: the copy
+        # loop never runs, so the manifest must be created before the copies
+        # and the empty sync must still complete.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
+    def test_sync_does_not_copy_when_recording_fails(self):
+        # An artifact copied without a manifest entry would be refused as a
+        # collision by the next sync and missed by unsync: the copy must not
+        # run when the record does. A manifest that is a directory blocks the
+        # append for every uid, root included.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        (real / ".kbuild-sync-manifest").mkdir()
+        try:
+            synced = self.run_script("sync", str(mirror), str(real))
+        finally:
+            (real / ".kbuild-sync-manifest").rmdir()
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
+
     def test_mirror_refuses_a_group_or_other_writable_directory(self):
         # The mirror name is predictable, so a foreign account could pre-create
         # it; an existing directory that is group/other writable (or not the
