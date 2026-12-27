@@ -17,6 +17,23 @@ if str(TOOLS_DIR) not in sys.path:
 from _bench_subprocess import run_in_process_group  # noqa: E402
 
 
+def _pid_is_live(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            stat = stat_path.read_text()
+            rparen = stat.rfind(")")
+            if rparen != -1 and stat[rparen + 2:rparen + 3] == "Z":
+                return False
+        except OSError:
+            return False
+    return True
+
+
 class BenchSubprocessTests(unittest.TestCase):
     def test_succeeds_on_zero_exit(self):
         run_in_process_group([sys.executable, "-c", "pass"], timeout=10)
@@ -35,15 +52,32 @@ class BenchSubprocessTests(unittest.TestCase):
             self.assertTrue(pid_file.is_file(), "background child PID file was not written")
             child_pid = int(pid_file.read_text().strip())
             deadline = time.monotonic() + 2.0
-            alive = True
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
-                    alive = False
-                    break
+            while time.monotonic() < deadline and _pid_is_live(child_pid):
                 time.sleep(0.05)
-            self.assertFalse(alive, f"background child {child_pid} survived process-group kill")
+            self.assertFalse(_pid_is_live(child_pid), f"background child {child_pid} survived kill")
+
+    def test_kills_sigterm_ignoring_descendant_even_when_leader_exits(self):
+        with tempfile.TemporaryDirectory(prefix="nvdriver-bench-subproc-") as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            descendant = (
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+            )
+            script = (
+                f"{shlex.quote(sys.executable)} -c {shlex.quote(descendant)} >/dev/null 2>&1 & "
+                f"echo $! > {shlex.quote(str(pid_file))}; "
+                "trap 'exit 0' TERM; while true; do sleep 0.1; done"
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_in_process_group(["sh", "-c", script], timeout=0.5)
+            self.assertTrue(pid_file.is_file(), "descendant PID file was not written")
+            child_pid = int(pid_file.read_text().strip())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and _pid_is_live(child_pid):
+                time.sleep(0.05)
+            self.assertFalse(
+                _pid_is_live(child_pid),
+                f"SIGTERM-ignoring descendant {child_pid} survived process-group kill",
+            )
 
 
 if __name__ == "__main__":
