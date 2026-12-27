@@ -1,6 +1,16 @@
 # GNU Make's $(shell) does not receive newly exported command-line variables.
 # Single-quote each resolved Make value, including literal quotes/dollars/newlines.
 nv_rs_shell_quote = '$(subst ','"'"',$(1))'
+# Backslash-escape spaces so a path stays one word where GNU make splits on
+# whitespace (include directives, rule targets, prerequisites). Repeated on
+# purpose: the top-level Makefile and src/nvidia/Makefile must define it before
+# their first include -- including this file, whose own include line needs the
+# escaping -- and utils.mk is also included directly by consumers with no
+# bootstrap of their own (tests/software-manager/codegen.mk,
+# tools/test_gpu_arch_codegen.sh), whose escaped rule targets below would
+# otherwise expand to empty.
+nv_rs_make_space := $(empty) $(empty)
+nv_rs_make_escape = $(subst $(nv_rs_make_space),\$(nv_rs_make_space),$(1))
 # Paths may be overridden for an explicit kernel/header tree and staging area.
 KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(or $(KDIR),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)

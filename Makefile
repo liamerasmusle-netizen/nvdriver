@@ -24,6 +24,14 @@ include $(ROOT_ESC)/utils.mk
 # sync and unsync calls in the recipes below move the mirror-root artifacts
 # between mirror and real tree, where the checkers expect them.
 NV_RS_KBUILD_M = $(shell sh "$(ROOT)/tools/kbuild_m.sh" mirror "$(ROOT)/kernel-open" uvm_bridge modeset_bridge)
+# $(shell) discards the helper's exit status: a failed mirror creation (an
+# unwritable base, a foreign directory at the mirror path) would otherwise
+# reach kernel Make as M="" and the sync calls with an empty mirror. Every
+# recipe that uses NV_RS_KBUILD_M opens with this check; the variable is
+# lazily expanded, so the check re-runs the idempotent helper once more.
+define nv_rs_require_kbuild_m
+@test -n "$(NV_RS_KBUILD_M)" || { echo "tools/kbuild_m.sh mirror produced no M= path (see the error above)" >&2; exit 2; }
+endef
 # TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
 TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
 # NV_RS_UVM_ABI_620 (620 bridge layouts) is derived once in utils.mk from this
@@ -32,6 +40,7 @@ TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STO
 all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
+	$(nv_rs_require_kbuild_m)
 	$(MAKE) -C "$(ROOT)/src/nvidia" all
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
@@ -39,6 +48,7 @@ modules:
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
+	$(nv_rs_require_kbuild_m)
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/uvm_bridge" NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
 	cd "$(ROOT)" && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
@@ -55,16 +65,19 @@ NV_RS_MODESET_TARGET_PROFILES := $(subst _,.,$(shell for f in "$(ROOT)"/src/nvid
 NV_RS_MODESET_RELEASE ?= $(strip $(if $(NV_RS_MODESET_TARGET),$(if $(word 3,$(subst ., ,$(NV_RS_MODESET_TARGET))),$(NV_RS_MODESET_TARGET),$(if $(filter 580,$(NV_RS_MODESET_TARGET_MAJOR)),$(REFERENCE_DRIVER_VERSION),$(if $(filter 1,$(words $(NV_RS_MODESET_TARGET_PROFILES))),$(NV_RS_MODESET_TARGET_PROFILES)))),$(REFERENCE_DRIVER_VERSION)))
 modeset-bridge: modules
 	@test -n "$(NV_RS_MODESET_RELEASE)" || { echo "modeset-bridge: no single driver profile for target stock ABI $(NV_RS_MODESET_TARGET); set NV_RS_MODESET_RELEASE=<release>"; exit 2; }
+	$(nv_rs_require_kbuild_m)
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/modeset_bridge" KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
 	cd "$(ROOT)" && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
+	$(nv_rs_require_kbuild_m)
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
 	resolved=$$(python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$$stage") && \
 	test -n "$$stage" && test "$$resolved" != / || { echo "Set INSTALL_MOD_PATH to a staging directory" >&2; exit 2; }; \
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
 clean:
+	$(nv_rs_require_kbuild_m)
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/modeset_bridge" clean
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/uvm_bridge" clean
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" clean

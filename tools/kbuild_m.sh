@@ -25,7 +25,8 @@
 #     real directories inside the mirror, or realpath(M=) resolves the symlink
 #     back to the spaced path. Their contents are symlinked; artifacts written
 #     into them stay in the mirror, so `sync` copies them back afterwards and
-#     `unsync` removes the copies after `make clean`, guided by a manifest.
+#     `unsync` removes the copies after `make clean`, guided by a manifest
+#     that `sync` writes into the real tree beside those copies.
 #   - kernel-open/modeset_bridge/Kbuild probes $(src)/../../src/nvidia/src/profile
 #     for compiled-in driver profiles. From the mirror that probe lands above
 #     the M root, whose only entry is kernel-open, so the repo's src/ is linked
@@ -73,7 +74,10 @@ mirror)
 	fi
 
 	base=${TMPDIR:-/tmp}
-	case $base in
+	# A space-free TMPDIR that is a symlink into a spaced directory would
+	# still put the mirror on a spaced path; test the resolved value.
+	resolved_base=$(realpath "$base" 2>/dev/null) || resolved_base=$base
+	case $resolved_base in
 	*[[:space:]]*) base=/tmp ;;
 	esac
 
@@ -81,9 +85,31 @@ mirror)
 	# runs or kbuild's .cmd dependency state would be invalidated every build.
 	uid=$(id -u 2>/dev/null || echo 0)
 	sum=$(printf '%s' "$src" | cksum | tr -d ' ')
-	dst="$base/nvdriver-kbuild-$uid-$sum/kernel-open"
+	parent="$base/nvdriver-kbuild-$uid-$sum"
+	dst="$parent/kernel-open"
 
-	mkdir -p "$dst"
+	# The mirror name is predictable (builder uid + cksum of the checkout
+	# path) and the default base is shared, so another local account could
+	# pre-create it and leave build rules for kbuild to read as the builder
+	# (CWE-377): a UID in the pathname proves nothing. Create both levels
+	# exclusively; whether just created or found, they must then be real
+	# directories owned by the builder with no group/other write bit. The
+	# sticky bit on /tmp stops a non-owner renaming what passed the check.
+	mkdir -p -- "$base"
+	mkdir -- "$parent" 2>/dev/null || :
+	mkdir -- "$dst" 2>/dev/null || :
+	for d in "$parent" "$dst"; do
+		if [ ! -d "$d" ] || [ -L "$d" ]; then
+			echo "kbuild_m.sh: $d exists and is not a real directory" >&2
+			exit 1
+		fi
+		# find reports matching paths, not a status: empty output means the
+		# directory failed the ownership/permission requirement.
+		if [ -z "$(find "$d" -maxdepth 0 -uid "$uid" ! -perm -g+w ! -perm -o+w 2>/dev/null)" ]; then
+			echo "kbuild_m.sh: $d is not owned by uid $uid or is writable by group/other; remove it and retry" >&2
+			exit 1
+		fi
+	done
 
 	# The repo's src/ next to the mirrored kernel-open (see the header): the
 	# modeset_bridge profile probe walks out of the M root and must find it.
@@ -97,8 +123,14 @@ mirror)
 		# mirror runs (make -j with two goals that expand NV_RS_KBUILD_M) would
 		# both rm -f and race the second ln -s into EEXIST under set -e.
 		if [ ! -L "$dst/../src" ] || [ "$(readlink "$dst/../src" 2>/dev/null)" != "$linked" ]; then
-			rm -f "$dst/../src"
-			ln -s "$linked" "$dst/../src"
+			# Create-then-rename: a plain rm+ln can interleave with a
+			# parallel run so that this ln -s follows the other run's fresh
+			# directory link and nests the new link inside the real repo;
+			# rename(2) never follows the destination.
+			tmp_link="$dst/../src.$$"
+			rm -f "$tmp_link"
+			ln -s "$linked" "$tmp_link"
+			mv -Tf "$tmp_link" "$dst/../src"
 		fi
 	fi
 
@@ -158,9 +190,23 @@ sync)
 	# and find does not follow the symlinked object directories (their
 	# artifacts already live in the real tree). cp --parents keeps any
 	# subdirectory layout (.tmp_versions/ and the like).
-	(cd "$dst" && find . -type f ! -name "$manifest" -exec cp -p --parents {} "$real/" \;)
-	(cd "$dst" && find . -type f ! -name "$manifest" | sed 's|^\./||' >>"$dst/$manifest")
-	sort -u -o "$dst/$manifest" "$dst/$manifest"
+	#
+	# find -exec does not propagate a failed cp as find's exit status (a
+	# batch reports zero even when cp failed), so the copies run under a
+	# shell that collects the statuses: sync fails outright on an incomplete
+	# publication instead of letting the manifest record files that never
+	# landed next to a stale, still-passing checkout copy.
+	#
+	# The manifest lives in the real tree, next to the copies it describes:
+	# unsync then cleans the checkout even when the mirror is gone, instead
+	# of depending on a ledger that lives only in the temporary mirror.
+	(cd "$dst" && NV_RS_SYNC_REAL="$real" find . -type f ! -name "$manifest" \
+		-exec sh -c 'rc=0; for f do cp -p --parents "$f" "$NV_RS_SYNC_REAL/" || rc=1; done; exit $rc' _ {} +) || {
+		echo "kbuild_m.sh: failed to copy mirror artifacts into $real" >&2
+		exit 1
+	}
+	(cd "$dst" && find . -type f ! -name "$manifest" | sed 's|^\./||' >>"$real/$manifest")
+	sort -u -o "$real/$manifest" "$real/$manifest"
 	;;
 
 unsync)
@@ -169,7 +215,9 @@ unsync)
 	if [ "$dst" = "$real" ]; then
 		exit 0
 	fi
-	if [ -f "$dst/$manifest" ]; then
+	# The manifest lives in the real tree (see sync), so removal is driven by
+	# the ledger beside the copies even when the mirror was wiped.
+	if [ -f "$real/$manifest" ]; then
 		while IFS= read -r f; do
 			[ -n "$f" ] || continue
 			rm -f "$real/$f"
@@ -178,9 +226,9 @@ unsync)
 			d=${f%/*}
 			[ "$d" = "$f" ] && d=.
 			rmdir "$real/$d" >/dev/null 2>&1 || :
-		done <"$dst/$manifest"
-		rm -f "$dst/$manifest"
+		done <"$real/$manifest"
 	fi
+	rm -f "$real/$manifest" "$dst/$manifest"
 	# Clean parity for the symlinked object directories: kbuild's clean sweeps
 	# its own cwd (the mirror root) with `find .`, and plain find does not
 	# descend into symlinked directories, so the .o/.cmd files written through

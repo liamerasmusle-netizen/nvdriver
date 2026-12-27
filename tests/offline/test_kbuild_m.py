@@ -157,6 +157,21 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(mirror.parent.parent, Path("/tmp"))
         shutil.rmtree(mirror.parent, ignore_errors=True)
 
+    def test_tmpdir_symlink_into_spaced_dir_falls_back_to_plain_tmp(self) -> None:
+        # A space-free TMPDIR that resolves through a symlink into a spaced
+        # directory would still put the mirror on a spaced path.
+        repo = self.make_repo(self.tmp, "space repo")
+        spaced_tmp = self.tmp / "spaced tmp"
+        spaced_tmp.mkdir()
+        link_tmp = self.tmp / "link-tmp"
+        link_tmp.symlink_to(spaced_tmp, target_is_directory=True)
+        result = self.run_script("mirror", str(repo / "kernel-open"), tmpdir=str(link_tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.assertNotIn(" ", str(mirror))
+        self.assertEqual(mirror.parent.parent, Path("/tmp"))
+        shutil.rmtree(mirror.parent, ignore_errors=True)
+
     def test_sync_copies_artifacts_and_unsync_removes_them(self) -> None:
         repo = self.make_repo(self.tmp, "space repo")
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
@@ -172,6 +187,8 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(synced.returncode, 0, synced.stderr)
         self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_file())
         self.assertTrue((real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").is_file())
+        # The manifest lives in the real tree, beside the copies it describes.
+        self.assertTrue((real / ".kbuild-sync-manifest").is_file())
         # Sources are symlinks in the mirror, so a plain find never copies
         # them back: the real tree gained exactly the two artifacts and the
         # bridge Kbuild is still the original file, byte for byte.
@@ -185,9 +202,74 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
         self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
         self.assertFalse((real / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod.c").exists())
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
         self.assertFalse((mirror / ".kbuild-sync-manifest").exists())
         # The real sources are untouched.
         self.assertTrue((real / "uvm_bridge" / "Kbuild").is_file())
+
+    def test_unsync_cleans_without_the_mirror(self):
+        # The ledger lives in the real tree, so cleanup still works when the
+        # temporary mirror is gone (a wiped $TMPDIR must not strand artifacts
+        # in the checkout).
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_file())
+
+        shutil.rmtree(mirror)
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
+    def test_sync_fails_when_an_artifact_copy_fails(self):
+        # find -exec does not propagate a failed cp; sync must fail on the
+        # incomplete publication and must not record the manifest.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        bridge = real / "uvm_bridge"
+        bridge.chmod(0o555)
+        try:
+            synced = self.run_script("sync", str(mirror), str(real))
+        finally:
+            bridge.chmod(0o755)
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+        self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
+
+    def test_mirror_refuses_a_group_or_other_writable_directory(self):
+        # The mirror name is predictable, so a foreign account could pre-create
+        # it; an existing directory that is group/other writable (or not the
+        # builder's) must stop the build instead of feeding kbuild planted
+        # rules.
+        repo = self.make_repo(self.tmp, "space repo")
+        first = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        mirror = Path(first.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        mirror.parent.chmod(0o775)
+        second = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("not owned by uid", second.stderr)
+
+        mirror.parent.chmod(0o755)
+        mirror.chmod(0o777)
+        third = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertNotEqual(third.returncode, 0)
+        self.assertIn("not owned by uid", third.stderr)
 
     def test_unsync_sweeps_clean_patterns_through_symlinked_dirs(self) -> None:
         repo = self.make_repo(self.tmp, "space repo")
