@@ -221,6 +221,55 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertNotIn("sanitizer=shadow-call-stack", flags)
         self.assertNotIn("target-feature=+reserve-x18", flags)
 
+    def pci_fixtures_recipe(self):
+        """The host-adapter CC recipe line, extracted from the production
+        Makefile so the test drives the real text, not a copy of it."""
+        lines = [
+            line
+            for line in (ROOT / "Makefile").read_text().splitlines()
+            if line.startswith("\t") and "pci-fixtures.c -o target/pci-fixtures" in line
+        ]
+        self.assertEqual(len(lines), 1, "expected exactly one pci-fixtures recipe line")
+        return lines[0]
+
+    def test_host_adapter_cc_takes_a_command_or_a_spaced_executable(self):
+        # A CC override is either one executable path -- which may itself
+        # contain spaces -- or a command with arguments (ccache gcc -m64).
+        # The recipe must run both forms: the whole value quoted only when
+        # it names an executable, split into command and arguments otherwise.
+        recipe = self.pci_fixtures_recipe()
+        makefile = self.root / "cc.mk"
+        makefile.write_text(f"ROOT := {self.root}\ncc-test:\n{recipe}\n")
+        (self.root / "target").mkdir(exist_ok=True)
+
+        def run(cc):
+            return subprocess.run(
+                ["make", "-s", "-f", str(makefile), "cc-test", f"CC={cc}"],
+                env=self.env, capture_output=True, text=True, check=False,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
+
+        # One executable path with a space in it: quoted as a whole, so the
+        # spaced path reaches the shell as one command.
+        done = run(str(self.compiler))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(
+            "-std=c11", (self.root / "target" / "pci-fixtures").read_text()
+        )
+
+        # A command with arguments: the command word carries no space of
+        # its own (an executable path with spaces PLUS arguments is the
+        # ambiguous form no shell can split), so the split branch runs it
+        # with the override's arguments ahead of the recipe's own flags.
+        recorder = self.root / "recorder"
+        shutil.copyfile(self.compiler, recorder)
+        recorder.chmod(0o755)
+        done = run(f"{recorder} -m64")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = (self.root / "target" / "pci-fixtures").read_text().splitlines()
+        self.assertEqual(args[0], "-m64")
+        self.assertIn("-std=c11", args)
+
 
 if __name__ == "__main__":
     unittest.main()

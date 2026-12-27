@@ -807,6 +807,144 @@ class KbuildMTests(unittest.TestCase):
             self.assertFalse((nvidia / name).exists(), f"{name} survived the sweep")
         self.assertTrue((nvidia / "pci_driver.c").is_file())
 
+    def test_sync_accepts_a_relative_real_dir(self):
+        # sync uses $real from inside the mirror's directory (the collision
+        # guard and the copy subshell both run there): a relative real must
+        # be anchored first, or the guard checks the mirror's own subtree
+        # and the manifest append targets a path that does not exist inside
+        # the mirror.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        synced = self.run_script(
+            "sync", str(mirror), "space repo/kernel-open", cwd=str(self.tmp)
+        )
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_file())
+        self.assertTrue((real / ".kbuild-sync-manifest").is_file())
+
+    def test_sync_does_not_create_directories_outside_the_real_tree(self):
+        # The containment check must run BEFORE mkdir -p: a redirected
+        # parent would otherwise get its missing subdirectory created
+        # outside the tree even though the publication is refused.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "sub").mkdir()
+        (mirror / "uvm_bridge" / "sub" / "Module.symvers").write_text("artifact\n")
+        outside = self.tmp / "redirected-parent"
+        outside.mkdir()
+        shutil.rmtree(real / "uvm_bridge")
+        (real / "uvm_bridge").symlink_to(outside)
+
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertIn("outside the real tree", synced.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_unsync_keeps_the_manifest_when_the_ledger_cannot_be_published(self):
+        # The ledger must be published BEFORE the manifest is removed, and
+        # atomically: a failed publication after the manifest was gone would
+        # leave the sweep with no verdict to restore, and a direct redirect
+        # would truncate the previous ledger before failing. A persist path
+        # that is a directory makes the staged rename fail for every uid.
+        repo = self.make_repo(self.tmp, "space repo")
+        real = repo / "kernel-open"
+        artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
+        artifact.write_text("user-authored replacement\n")
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
+        )
+
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (real / ".kbuild-unsync-keep").mkdir()
+        failed = self.run_script("unsync", str(mirror), str(real))
+        self.assertNotEqual(failed.returncode, 0)
+        # The manifest survives for a retry, and the replacement was not
+        # swept: the sweep runs only after the ledger is published.
+        self.assertTrue((real / ".kbuild-sync-manifest").is_file())
+        self.assertEqual(artifact.read_text(), "user-authored replacement\n")
+
+        (real / ".kbuild-unsync-keep").rmdir()
+        ok = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(artifact.read_text(), "user-authored replacement\n")
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+        self.assertTrue((real / ".kbuild-unsync-keep").is_file())
+
+    def test_unsync_sweep_spares_files_behind_a_symlinked_directory(self):
+        # find -L descends through symlinked ANCESTOR directories, so a
+        # matched path can be a plain file living outside both trees. The
+        # sweep must decide on every resolved target, not only on matches
+        # that are links themselves: a directory link into a scratch space
+        # hides regular files there, while the mirror's own artifacts must
+        # still be removed.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        (scratch / "shared.o").write_text("owned by someone else\n")
+        (mirror / "nvidia").unlink()
+        (mirror / "nvidia").symlink_to(scratch, target_is_directory=True)
+        # A mirror-native artifact: a regular file in a bridge directory.
+        native = mirror / "uvm_bridge" / "nvidia_rs_uvm_bridge.mod"
+        native.write_text("mirror artifact\n")
+
+        unsynced = self.run_script("unsync", str(mirror), str(repo / "kernel-open"))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertEqual((scratch / "shared.o").read_text(), "owned by someone else\n")
+        self.assertFalse(native.exists())
+
+    def test_unsync_leaves_a_recorded_artifact_whose_parent_was_redirected(self):
+        # A matching digest does not prove the recorded path is still the
+        # synced file: the parent may have been redirected since the sync,
+        # and rm follows a symlinked parent into a file outside the real
+        # tree. Module.symvers is not a sweep pattern, so only the manifest
+        # loop can reach it -- the containment guard must live there.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+
+        # Redirect the artifact's whole parent out of the tree after the
+        # sync: the recorded path still resolves, with the same digest.
+        outside = self.tmp / "redirected-tree"
+        outside.mkdir()
+        shutil.move(str(real / "uvm_bridge"), str(outside / "uvm_bridge"))
+        (real / "uvm_bridge").symlink_to(outside / "uvm_bridge", target_is_directory=True)
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertIn("resolves outside the real tree", unsynced.stderr)
+        self.assertEqual(
+            (outside / "uvm_bridge" / "Module.symvers").read_text(),
+            "0x1\tsym\tEXPORT\t\n",
+        )
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
     def test_usage_error_exits_2(self) -> None:
         result = self.run_script()
         self.assertEqual(result.returncode, 2)

@@ -91,6 +91,20 @@ safe_tmp_base() {
 	printf '%s\n' "$b"
 }
 
+# Echo $1 as an absolute path. An absolute value passes through; a relative
+# one resolves against the current directory; a cd that fails (the path does
+# not exist) echoes the value unchanged. CDPATH is cleared so the cd cannot
+# land somewhere else through a CDPATH entry.
+abs_path() {
+	case $1 in
+	/*) printf '%s\n' "$1" ;;
+	*)
+		p=$(CDPATH= cd -- "$1" 2>/dev/null && pwd) || p=
+		if [ -n "$p" ]; then printf '%s\n' "$p"; else printf '%s\n' "$1"; fi
+		;;
+	esac
+}
+
 case $mode in
 mirror)
 	src=$2
@@ -119,15 +133,7 @@ mirror)
 	# Kbuild -> my repo/kernel-open/Kbuild that dangle inside the mirror.
 	# Anchor src so every link target is absolute; the mirror name below is
 	# derived from the anchored path, so it stays stable across runs.
-	case $src in
-	/*) ;;
-	*)
-		anchored=$(CDPATH= cd -- "$(dirname -- "$src")" 2>/dev/null && pwd) || anchored=
-		if [ -n "$anchored" ]; then
-			src="$anchored/${src##*/}"
-		fi
-		;;
-	esac
+	src=$(abs_path "$src")
 
 	base=$(safe_tmp_base)
 
@@ -241,6 +247,11 @@ sync)
 	if [ "$dst" = "$real" ]; then
 		exit 0
 	fi
+	# The collision guard and the copy subshell use $real from inside the
+	# mirror's directory (the subshell runs with the mirror as its cwd), so
+	# a relative real must be anchored before either sees it -- the same
+	# rule mirror applies to its src.
+	real=$(abs_path "$real")
 	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
 	# Regular files in the mirror are build artifacts: sources are symlinks,
 	# and find does not follow the symlinked object directories (their
@@ -305,7 +316,12 @@ sync)
 	# tree would otherwise publish artifacts into storage the checkout does
 	# not own, so a destination parent is only used while it resolves
 	# inside the real tree (the same rule the clean sweep applies to the
-	# mirror's links, in the other direction).
+	# mirror's links, in the other direction). The check runs twice: on the
+	# nearest EXISTING ancestor before mkdir -p (otherwise a redirected
+	# parent gets its missing subdirectory created outside the tree even
+	# though the publication is refused) and on the destination itself
+	# after it (a directory swapped between the two checks must not become
+	# the publication path).
 	#
 	# A signal that lands mid-copy would strand the staged file in the real
 	# tree -- neither a later sync nor unsync removes a leftover staged
@@ -313,7 +329,13 @@ sync)
 	# trapped; such a leftover is inert and carries no ownership.
 	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_REAL_DIR="$real_dir" NV_RS_SYNC_MANIFEST="$manifest" \
 		find . -type f ! -name "$manifest" \
-		-exec sh -c 'tmp=
+		-exec sh -c 'inside_real() {
+			case $(readlink -f -- "$1" 2>/dev/null) in
+			"$NV_RS_SYNC_REAL_DIR"|"$NV_RS_SYNC_REAL_DIR"/*) return 0 ;;
+			esac
+			return 1
+		}
+			tmp=
 			trap "rm -f -- \"\$tmp\" 2>/dev/null; exit 1" HUP INT TERM
 			rc=0; for f do
 			rel=${f#./}
@@ -321,16 +343,16 @@ sync)
 			if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
 				d=${rel%/*}
 				[ "$d" = "$rel" ] && d=.
-				mkdir -p -- "$NV_RS_SYNC_REAL/$d" || rc=1
-				dp=$(readlink -f -- "$NV_RS_SYNC_REAL/$d" 2>/dev/null) || dp=
-				case $dp in
-				"$NV_RS_SYNC_REAL_DIR"|"$NV_RS_SYNC_REAL_DIR"/*) ;;
-				*)
+				gp="$NV_RS_SYNC_REAL/$d"
+				while [ ! -e "$gp" ] && [ ! -L "$gp" ]; do
+					gp=${gp%/*}
+					[ -n "$gp" ] || gp=/
+				done
+				if ! inside_real "$gp" || ! mkdir -p -- "$NV_RS_SYNC_REAL/$d" || ! inside_real "$NV_RS_SYNC_REAL/$d"; then
 					echo "kbuild_m.sh: $NV_RS_SYNC_REAL/$d resolves outside the real tree; not publishing $rel" >&2
 					rc=1
 					continue
-					;;
-				esac
+				fi
 				tmp="$NV_RS_SYNC_REAL/$rel.tmp.$$"
 				if cp -p -- "$f" "$tmp" && mv -Tf -- "$tmp" "$NV_RS_SYNC_REAL/$rel"; then
 					:
@@ -352,6 +374,14 @@ sync)
 	# drop the other sync's concurrent append -- an unrecorded copy the next
 	# sync would then refuse as a collision. Duplicate lines are harmless:
 	# unsync removes each recorded path and the manifest itself.
+	#
+	# The ledger coordinates one checkout's sync/unsync pair, not several
+	# cleanups racing it: a sync recording while an unsync driven by a
+	# DIFFERENT mirror reads the manifest can still leave that mirror's
+	# artifact unrecorded. make drives build and clean as separate goals --
+	# and separate make invocations -- so the pair does not overlap in a
+	# normal tree; coordinating concurrent mirrors would need a lock the
+	# script deliberately does not take.
 	;;
 
 unsync)
@@ -360,6 +390,9 @@ unsync)
 	if [ "$dst" = "$real" ]; then
 		exit 0
 	fi
+	# The physical real tree: the manifest loop below checks recorded paths
+	# against it, and the sweep receives it as its containment root.
+	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
 	# The manifest lives in the real tree (see sync), so removal is driven by
 	# the ledger beside the copies even when the mirror was wiped. A recorded
 	# path is removed only while its content still matches the digest sync
@@ -404,14 +437,32 @@ unsync)
 			[ -n "$f" ] || continue
 			if [ -e "$real/$f" ]; then
 				out=$(cksum <"$real/$f" 2>/dev/null) || out=
+				# Where the recorded path resolves NOW: the verdict
+				# below and the keep-list entry both speak of the
+				# resolved path, not the recorded one.
+				rf=$(readlink -f -- "$real/$f" 2>/dev/null) || rf=
 				if [ "${out%%[!0-9]*}" != "$sum" ]; then
 					echo "kbuild_m.sh: $real/$f no longer matches the recorded artifact; leaving it in place" >&2
-					kr=$(readlink -f -- "$real/$f" 2>/dev/null) || kr=
-					if [ -n "$kr" ]; then
-						printf '%s\n' "$kr" >>"$keep"
+					if [ -n "$rf" ]; then
+						printf '%s\n' "$rf" >>"$keep"
 					fi
 					continue
 				fi
+				# A matching digest does not prove the path is still
+				# the synced one: the parent may have been redirected
+				# since the sync, and rm follows a symlinked parent
+				# into a file outside the real tree. Remove only
+				# while the resolved path stays inside it.
+				case $rf in
+				"$real_dir"/*) ;;
+				*)
+					echo "kbuild_m.sh: $real/$f resolves outside the real tree; leaving it in place" >&2
+					if [ -n "$rf" ]; then
+						printf '%s\n' "$rf" >>"$keep"
+					fi
+					continue
+					;;
+				esac
 			fi
 			rm -f "$real/$f"
 			# Drop the parent directory only when the synced artifacts
@@ -420,6 +471,37 @@ unsync)
 			[ "$d" = "$f" ] && d=.
 			rmdir "$real/$d" >/dev/null 2>&1 || :
 		done <"$real/$manifest"
+	fi
+	# Persist this run's verdicts for later cleanups, dropping entries whose
+	# file is gone: a replacement the user deleted in the meantime no longer
+	# needs sparing, and a path a later sync recorded and this script removed
+	# legitimately must not stay excluded from the sweep.
+	#
+	# Published BEFORE the manifest goes, and atomically (stage + rename):
+	# a failed publication after the manifest was removed would leave the
+	# verdicts with no ledger to restore them -- the next unsync would sweep
+	# the very replacements this run spared, and the direct redirect would
+	# have truncated the previous ledger before failing. On failure the
+	# manifest stays, so a retry re-runs the whole cleanup.
+	new_keep=
+	while IFS= read -r kr; do
+		[ -n "$kr" ] || continue
+		[ -e "$kr" ] || continue
+		new_keep="$new_keep$kr
+"
+	done <"$keep"
+	if [ -n "$new_keep" ]; then
+		persist_tmp="$persist.tmp.$$"
+		if printf '%s' "$new_keep" >"$persist_tmp" && mv -Tf -- "$persist_tmp" "$persist"; then
+			:
+		else
+			rm -f -- "$persist_tmp"
+			rm -rf -- "$keep_dir"
+			echo "kbuild_m.sh: failed to publish $persist; leaving $real/$manifest in place for a retry" >&2
+			exit 1
+		fi
+	else
+		rm -f -- "$persist"
 	fi
 	rm -f "$real/$manifest" "$dst/$manifest"
 	# Clean parity for the symlinked object directories: kbuild's clean sweeps
@@ -437,16 +519,20 @@ unsync)
 	# kbuild's own find has already removed everything reachable -- at worst a
 	# failed sweep leaves what an un-swept clean leaves today.
 	#
-	# A symlink is only followed to a removable target when the target lives
-	# inside the real tree: the mirror's own entries link back into it, but a
-	# checkout can also carry artifact-named symlinks pointing at anything
-	# (shared.o into a scratch directory), and rm on the resolved target would
-	# delete files nobody mirrored. Replaced artifacts -- the paths the
-	# manifest loop just spared via the keep list -- are skipped here too, so
-	# the sweep cannot undo the digest verdict by reaching the file through
-	# the mirror's links.
-	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
-	(cd "$dst" && NV_RS_UNSYNC_REAL="$real_dir" NV_RS_UNSYNC_KEEP="$keep" find -L . \
+	# Every match is decided on its RESOLVED target, not on the matched
+	# path's own shape: a root-level entry can be a link back into the real
+	# tree (a checkout built before it moved to a spaced path), and find -L
+	# also walks symlinked ANCESTOR directories, so a plain file matched
+	# there says nothing about where it lives. Only targets inside the real
+	# tree (the mirror's own links point back into it) or inside the mirror
+	# itself (the bridges' own artifacts) are ours to remove; a checkout can
+	# also carry artifact-named links or directories pointing at anything
+	# (shared.o into a scratch directory), and rm on the resolved target
+	# would delete files nobody mirrored. Replaced artifacts -- the paths
+	# the manifest loop just spared via the keep list -- are skipped here
+	# too, so the sweep cannot undo the digest verdict by reaching the file
+	# through the mirror's links.
+	(cd "$dst" && NV_RS_UNSYNC_MIRROR=$(pwd -P) NV_RS_UNSYNC_REAL="$real_dir" NV_RS_UNSYNC_KEEP="$keep" find -L . \
 		\( -name '*.[aios]' -o -name '*.rsi' -o -name '*.ko' -o -name '.*.cmd' \
 		-o -name '.depcheck.mk*' \
 		-o -name '*.ko.*' -o -name '*.o.thinlto.bc' \
@@ -465,18 +551,12 @@ unsync)
 		-o -name '*.long-type-*.txt' \
 		-o -name '*.header-check' \
 		\) -type f -exec sh -c 'for p do
-			# A root-level entry can be a link back into the real tree (a
-			# checkout built before it moved to a spaced path): rm on the
-			# link would unlink the link and leave the real artifact
-			# behind, so decide on the resolved target instead.
 			r=$(readlink -f -- "$p" 2>/dev/null) || r=
 			[ -n "$r" ] || continue
-			if [ -L "$p" ]; then
-				case $r in
-				"$NV_RS_UNSYNC_REAL"/*) ;;
-				*) continue ;;
-				esac
-			fi
+			case $r in
+			"$NV_RS_UNSYNC_REAL"/*|"$NV_RS_UNSYNC_MIRROR"/*) ;;
+			*) continue ;;
+			esac
 			if [ -n "$NV_RS_UNSYNC_KEEP" ] && [ -f "$NV_RS_UNSYNC_KEEP" ]; then
 				if grep -Fxq -- "$r" "$NV_RS_UNSYNC_KEEP"; then
 					continue
@@ -484,22 +564,6 @@ unsync)
 			fi
 			[ -f "$r" ] && rm -f -- "$r"
 		done' _ {} +) || :
-	# Persist this run's verdicts for later cleanups, dropping entries whose
-	# file is gone: a replacement the user deleted in the meantime no longer
-	# needs sparing, and a path a later sync recorded and this script removed
-	# legitimately must not stay excluded from the sweep.
-	new_keep=
-	while IFS= read -r kr; do
-		[ -n "$kr" ] || continue
-		[ -e "$kr" ] || continue
-		new_keep="$new_keep$kr
-"
-	done <"$keep"
-	if [ -n "$new_keep" ]; then
-		printf '%s' "$new_keep" >"$persist"
-	else
-		rm -f -- "$persist"
-	fi
 	rm -rf -- "$keep_dir"
 	;;
 

@@ -376,7 +376,11 @@ test-host-adapters:
 	cd "$(ROOT)" && tools/check_irq_mock.sh
 	cd "$(ROOT)" && tools/test_pci_bridge.sh
 	cd "$(ROOT)" && mkdir -p target
-	cd "$(ROOT)" && "$(CC)" -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
+	# A CC override is either one executable path -- which may itself contain
+	# spaces -- or a command with arguments (ccache gcc -m64). Quote the whole
+	# value only when it names an executable; otherwise let the shell split it
+	# into command and arguments.
+	cd "$(ROOT)" && pci_cc='$(CC)'; if [ -x "$$pci_cc" ]; then set -- "$$pci_cc"; else set -- $$pci_cc; fi && "$$@" -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
 	cd "$(ROOT)" && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.
