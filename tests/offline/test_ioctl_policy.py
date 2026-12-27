@@ -117,25 +117,23 @@ static int test_xfer_envelope_and_bounds(void)
     CHECK(nv_rs_plan(xfer_ok, outer_ptr, NULL, &req) == 1);
     CHECK(req.command == NV_RS_XFER_CMD && req.size == 16 && req.pointer == outer_ptr);
 
-    /* Phase 2: valid inner commands (including 0, 210, 212, 255) and max size (16384). */
+    /* Phase 2: exhaustively check all inner commands 0..255 (211 rejected, all others accepted)
+     * plus size boundaries 0, 1, and NV_RS_OUTER_MAX (16384). */
     struct nv_rs_xfer xfer = { .command = 0x2a, .size = NV_RS_OUTER_MAX, .pointer = inner_ptr };
     CHECK(nv_rs_plan(xfer_ok, outer_ptr, &xfer, &req) == 0);
     CHECK(req.command == 0x2a && req.size == NV_RS_OUTER_MAX && req.pointer == inner_ptr);
 
-    xfer.command = 0;
-    xfer.size = 0;
-    CHECK(nv_rs_plan(xfer_ok, outer_ptr, &xfer, &req) == 0);
-    CHECK(req.command == 0 && req.size == 0 && req.pointer == inner_ptr);
-
-    xfer.command = 255;
-    xfer.size = 1;
-    CHECK(nv_rs_plan(xfer_ok, outer_ptr, &xfer, &req) == 0);
-    CHECK(req.command == 255 && req.size == 1 && req.pointer == inner_ptr);
-
-    /* Recursive XFER nesting must be rejected. */
-    xfer.command = NV_RS_XFER_CMD;
-    xfer.size = 16;
-    CHECK(nv_rs_plan(xfer_ok, outer_ptr, &xfer, &req) == -EINVAL);
+    for (unsigned int cmd = 0; cmd <= 255; cmd++) {
+        xfer.command = cmd;
+        xfer.size = (cmd == 0) ? 0 : 16;
+        if (cmd == NV_RS_XFER_CMD) {
+            /* Recursive XFER nesting must be rejected. */
+            CHECK(nv_rs_plan(xfer_ok, outer_ptr, &xfer, &req) == -EINVAL);
+        } else {
+            CHECK(nv_rs_plan(xfer_ok, outer_ptr, &xfer, &req) == 0);
+            CHECK(req.command == cmd && req.size == xfer.size && req.pointer == inner_ptr);
+        }
+    }
 
     /* Inner command > 255 must be rejected. */
     xfer.command = 256;
