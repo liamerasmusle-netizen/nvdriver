@@ -195,7 +195,7 @@ def compare_buffers(expected: bytes, observed: bytes) -> Tuple[int, Optional[int
         return 0, None
     mismatches = 0
     first = None
-    for i, (a, b) in enumerate(zip(expected, observed)):
+    for i, (a, b) in enumerate(zip(expected, observed, strict=True)):
         if a != b:
             if first is None:
                 first = i
@@ -487,7 +487,7 @@ def evaluate_gate(
     ded_delta = 0
     ecc_continuity_lost = False
     if telemetry_ok:
-        for prev, cur in zip(all_samples, all_samples[1:]):
+        for prev, cur in zip(all_samples, all_samples[1:], strict=False):
             assert prev.sec_total is not None and cur.sec_total is not None
             assert prev.ded_total is not None and cur.ded_total is not None
             if cur.sec_total < prev.sec_total or cur.ded_total < prev.ded_total:
@@ -701,7 +701,7 @@ def query_ecc_and_temp_nvidia_smi(gpu_id: Union[int, str]) -> EccSample:
         "--format=csv,noheader,nounits",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         return EccSample(available=False, error=f"nvidia-smi execution failed: {exc}")
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -734,7 +734,7 @@ def query_gpu_pci_bdf_nvidia_smi(gpu_id: Union[int, str]) -> Optional[str]:
         return None
     cmd = [smi, f"--id={gpu_id}", "--query-gpu=pci.bus_id", "--format=csv,noheader"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -1176,7 +1176,7 @@ def query_gpu_compute_pids_nvidia_smi(gpu_id: Union[int, str]) -> List[int]:
         return []
     cmd = [smi, "pmon", "-c", "1", "-s", "u", "-i", str(gpu_id)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -1564,7 +1564,7 @@ def run_rung_probe(
             return
         checks_run.append("reference_text")
         ref_sha = hashlib.sha256(reference_text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-        for ref_idx in range(reference_runs):
+        for _ref_idx in range(reference_runs):
             rc_i, gpu_i, text_i = _invoke_workload_capture(
                 run_workload_fn, workload, _live_workload_check, mid_samples
             )
