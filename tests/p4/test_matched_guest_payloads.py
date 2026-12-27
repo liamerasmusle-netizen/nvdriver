@@ -39,6 +39,7 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
             env=env,
             cwd=cwd,
             check=False,
+            timeout=60,
         )
 
     def _write_stub_compiler(
