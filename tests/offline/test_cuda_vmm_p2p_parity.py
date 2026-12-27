@@ -86,6 +86,12 @@ static int g_vmm_va_frees = 0;
 static int g_stream_destroys = 0;
 static int g_event_destroys = 0;
 static int g_vmm_ctx1_launches = 0;
+static int g_pool_allocs = 0;
+static int g_pool_frees = 0;
+static int g_event_records = 0;
+static int g_stream1_synced = 0;
+static int g_sync1_before_pool_free = 0;
+static int g_ctx0_after_pool_alloc = 0;
 
 CUresult cuInit(unsigned int flags) { (void)flags; return 0; }
 CUresult cuDeviceGetCount(int *c) { *c = 2; return 0; }
@@ -130,6 +136,13 @@ CUresult cuCtxSetCurrent(CUcontext ctx) {
         g_vmm_ctx1_launches++;
         int fail_at = env_int("FAIL_CTX1_AT");
         if (fail_at && g_vmm_ctx1_launches == fail_at) {
+            g_last_ctx_failed = 1;
+            return 201;
+        }
+    } else if (ctx == (CUcontext)(uintptr_t)0x100 && g_pool_allocs > 0) {
+        g_ctx0_after_pool_alloc++;
+        int fail_n = env_int("FAIL_CTX0_AFTER_POOL_N");
+        if (fail_n && g_ctx0_after_pool_alloc <= fail_n) {
             g_last_ctx_failed = 1;
             return 201;
         }
@@ -277,11 +290,14 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytes, CUstream s) {
     (void)s;
     void *p = calloc(1, bytes);
     if (!p) return 2;
+    g_pool_allocs++;
     *dptr = (CUdeviceptr)(uintptr_t)p;
     return 0;
 }
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream s) {
     (void)s;
+    g_pool_frees++;
+    if (g_stream1_synced) g_sync1_before_pool_free = 1;
     free((void *)(uintptr_t)dptr);
     return 0;
 }
@@ -298,7 +314,10 @@ CUresult cuStreamDestroy_v2(CUstream s) {
     if (fail && g_stream_destroys == 1) return fail;
     return 0;
 }
-CUresult cuStreamSynchronize(CUstream s) { (void)s; return 0; }
+CUresult cuStreamSynchronize(CUstream s) {
+    if (s == (CUstream)(uintptr_t)0x402) g_stream1_synced = 1;
+    return 0;
+}
 CUresult cuStreamWaitEvent(CUstream s, CUevent ev, unsigned int flags) {
     (void)s; (void)ev; (void)flags;
     if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
@@ -315,7 +334,13 @@ CUresult cuEventDestroy_v2(CUevent ev) {
     g_event_destroys++;
     return 0;
 }
-CUresult cuEventRecord(CUevent ev, CUstream s) { (void)ev; (void)s; return 0; }
+CUresult cuEventRecord(CUevent ev, CUstream s) {
+    (void)ev; (void)s;
+    g_event_records++;
+    int fail = env_int("FAIL_EV1_RECORD");
+    if (fail && g_event_records == 2) return fail;
+    return 0;
+}
 
 CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t bytes) {
     if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
@@ -365,10 +390,11 @@ CUresult cuLaunchKernel(CUfunction f,
 __attribute__((destructor))
 static void dump_counters(void) {
     fprintf(stderr,
-            "STUB_COUNTERS bad_after_ctx=%d ctx_destroys=%d streams=%d events=%d unmaps=%d releases=%d va_frees=%d\n",
+            "STUB_COUNTERS bad_after_ctx=%d ctx_destroys=%d streams=%d events=%d unmaps=%d releases=%d va_frees=%d pool_allocs=%d pool_frees=%d sync1_before_free=%d\n",
             g_bad_op_after_ctx_fail, g_ctx_destroys,
             g_stream_destroys, g_event_destroys,
-            g_vmm_unmaps, g_vmm_releases, g_vmm_va_frees);
+            g_vmm_unmaps, g_vmm_releases, g_vmm_va_frees,
+            g_pool_allocs, g_pool_frees, g_sync1_before_pool_free);
 }
 """
 
@@ -483,6 +509,30 @@ class CudaVmmP2pParityTests(unittest.TestCase):
                 self.assertTrue(check_fn(report), report)
                 c = self._counters(res.stderr)
                 self.assertEqual(c["ctx_destroys"], 2)
+
+    def test_pool_ev1_record_failure_drains_stream1_before_freeing_d_pool(self):
+        res, report = self._run_probe({"FAIL_EV1_RECORD": "700"})
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["pool_p2p_ok"])
+        c = self._counters(res.stderr)
+        self.assertEqual(c["pool_allocs"], 1)
+        self.assertEqual(c["pool_frees"], 1)
+        self.assertEqual(c["sync1_before_free"], 1)
+        self.assertEqual(c["ctx_destroys"], 2)
+
+    def test_pool_transient_ctx0_failure_retries_d_pool_free_in_teardown(self):
+        res, report = self._run_probe({"FAIL_CTX0_AFTER_POOL_N": "2"})
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["pool_p2p_ok"])
+        self.assertEqual(report["pool_rcs"]["teardown"], 0)
+        c = self._counters(res.stderr)
+        self.assertEqual(c["pool_allocs"], 1)
+        self.assertEqual(c["pool_frees"], 1)
+        self.assertEqual(c["sync1_before_free"], 1)
+        self.assertEqual(c["bad_after_ctx"], 0)
+        self.assertEqual(c["ctx_destroys"], 2)
 
 
 if __name__ == "__main__":
