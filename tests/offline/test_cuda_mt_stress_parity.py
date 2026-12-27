@@ -57,9 +57,18 @@ static int env_int(const char *name) {
     return (v && *v) ? atoi(v) : 0;
 }
 
+static int fail_prod_step(const char *step) {
+    const char *v = getenv("FAIL_PROD_STEP");
+    return (v && strcmp(v, step) == 0) ? 700 : 0;
+}
+
 static int g_prod_stream_a_id = 0;
+static int g_prod_stream_b_id = 0;
+static int g_prod_ev_id = 0;
 static int g_prod_alloc_seq = 0;
+static int g_prod_host_seq = 0;
 static CUdeviceptr g_prod_d_in = 0, g_prod_d_mid = 0, g_prod_d_out = 0;
+static void *g_prod_h_in = NULL, *g_prod_h_out = NULL;
 static int g_in_prod_cons = 0;
 
 CUresult cuInit(unsigned int flags) { (void)flags; return 0; }
@@ -142,10 +151,9 @@ CUresult cuMemFree_v2(CUdeviceptr dptr) {
     int rc = 0;
     pthread_mutex_lock(&g_mu);
     g_dev_frees++;
-    if (dptr == g_prod_d_mid) {
-        int fail = env_int("FAIL_PROD_FREE_MID");
-        if (fail) rc = fail;
-    }
+    if (dptr == g_prod_d_in) rc = fail_prod_step("cuMemFree_in");
+    else if (dptr == g_prod_d_mid) rc = fail_prod_step("cuMemFree_mid");
+    else if (dptr == g_prod_d_out) rc = fail_prod_step("cuMemFree_out");
     pthread_mutex_unlock(&g_mu);
     free((void *)(uintptr_t)dptr);
     return rc;
@@ -155,16 +163,24 @@ CUresult cuMemAllocHost_v2(void **pp, size_t bytes) {
     if (!p) return 2;
     pthread_mutex_lock(&g_mu);
     g_host_allocs++;
+    if (g_in_prod_cons) {
+        g_prod_host_seq++;
+        if (g_prod_host_seq == 1) g_prod_h_in = p;
+        else if (g_prod_host_seq == 2) g_prod_h_out = p;
+    }
     pthread_mutex_unlock(&g_mu);
     *pp = p;
     return 0;
 }
 CUresult cuMemFreeHost(void *p) {
+    int rc = 0;
     pthread_mutex_lock(&g_mu);
     g_host_frees++;
+    if (p == g_prod_h_in) rc = fail_prod_step("cuMemFreeHost_in");
+    else if (p == g_prod_h_out) rc = fail_prod_step("cuMemFreeHost_out");
     pthread_mutex_unlock(&g_mu);
     free(p);
-    return 0;
+    return rc;
 }
 CUresult cuMemsetD32_v2(CUdeviceptr dst, unsigned int val, size_t n) {
     uint32_t *p = (uint32_t *)(uintptr_t)dst;
@@ -191,10 +207,12 @@ CUresult cuStreamCreate(CUstream *ps, unsigned int flags) {
     pthread_mutex_lock(&g_mu);
     int id = ++g_stream_id;
     g_stream_creates++;
-    /* Streams 1..4 belong to Test 1 workers; stream 5 is Test 2 stream_a. */
+    /* Streams 1..4 belong to Test 1 workers; streams 5..6 are Test 2 stream_a/stream_b. */
     if (id == 5) {
         g_prod_stream_a_id = id;
         g_in_prod_cons = 1;
+    } else if (id == 6) {
+        g_prod_stream_b_id = id;
     }
     pthread_mutex_unlock(&g_mu);
     *ps = (CUstream)(uintptr_t)id;
@@ -213,23 +231,30 @@ CUresult cuStreamWaitEvent(CUstream s, CUevent ev, unsigned int flags) {
 }
 CUresult cuStreamDestroy_v2(CUstream s) {
     int id = (int)(uintptr_t)s;
+    int rc = 0;
     pthread_mutex_lock(&g_mu);
     g_stream_destroys++;
     if (id == g_prod_stream_a_id) {
         g_in_prod_cons = 0;
+        rc = fail_prod_step("cuStreamDestroy_a");
+    } else if (id == g_prod_stream_b_id) {
+        rc = fail_prod_step("cuStreamDestroy_b");
     }
     pthread_mutex_unlock(&g_mu);
     if (id == 2) {
         int fail = env_int("FAIL_MT_STREAM_DESTROY");
         if (fail) return fail;
     }
-    return 0;
+    return rc;
 }
 CUresult cuEventCreate(CUevent *pe, unsigned int flags) {
     (void)flags;
     pthread_mutex_lock(&g_mu);
     int id = ++g_event_id;
     g_event_creates++;
+    if (g_in_prod_cons) {
+        g_prod_ev_id = id;
+    }
     pthread_mutex_unlock(&g_mu);
     *pe = (CUevent)(uintptr_t)id;
     return 0;
@@ -238,14 +263,18 @@ CUresult cuEventRecord(CUevent ev, CUstream s) { (void)ev; (void)s; return 0; }
 CUresult cuEventSynchronize(CUevent ev) { (void)ev; return 0; }
 CUresult cuEventDestroy_v2(CUevent ev) {
     int id = (int)(uintptr_t)ev;
+    int rc = 0;
     pthread_mutex_lock(&g_mu);
     g_event_destroys++;
+    if (id == g_prod_ev_id) {
+        rc = fail_prod_step("cuEventDestroy");
+    }
     pthread_mutex_unlock(&g_mu);
     if (id == 1) {
         int fail = env_int("FAIL_MT_EVENT_DESTROY");
         if (fail) return fail;
     }
-    return 0;
+    return rc;
 }
 
 CUresult cuLaunchKernel(CUfunction f,
@@ -412,12 +441,23 @@ class CudaMtStressParityTests(unittest.TestCase):
         self._assert_all_resources_freed(res.stderr)
 
     def test_prod_teardown_failure_fails_prod_cons_and_frees_rest(self):
-        res, report = self._run_probe({"FAIL_PROD_FREE_MID": "700"})
-        self.assertEqual(res.returncode, 1)
-        self.assertFalse(report["passed"])
-        self.assertFalse(report["prod_cons_ok"])
-        self.assertEqual(report["prod_cons_error"], "cuMemFree_mid_rc=700")
-        self._assert_all_resources_freed(res.stderr)
+        for step in (
+            "cuMemFreeHost_out",
+            "cuMemFreeHost_in",
+            "cuMemFree_out",
+            "cuMemFree_mid",
+            "cuMemFree_in",
+            "cuEventDestroy",
+            "cuStreamDestroy_b",
+            "cuStreamDestroy_a",
+        ):
+            with self.subTest(step=step):
+                res, report = self._run_probe({"FAIL_PROD_STEP": step})
+                self.assertEqual(res.returncode, 1)
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["prod_cons_ok"])
+                self.assertEqual(report["prod_cons_error"], f"{step}_rc=700")
+                self._assert_all_resources_freed(res.stderr)
 
     def test_primary_cleanup_failures_fail_probe_and_release_ctx(self):
         for env_key, expected_err in (
