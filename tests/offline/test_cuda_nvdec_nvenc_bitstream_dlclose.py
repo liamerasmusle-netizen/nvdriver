@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -24,8 +25,15 @@ typedef int CUresult;
 typedef int CUdevice;
 typedef void *CUcontext;
 
-static int g_dlopen_calls = 0;
-static int g_dlclose_calls = 0;
+static int g_tok_cuda;
+static int g_tok_nvenc;
+static int g_tok_cuvid;
+
+static int g_open_cuda = 0, g_close_cuda = 0;
+static int g_open_nvenc = 0, g_close_nvenc = 0;
+static int g_open_cuvid = 0, g_close_cuvid = 0;
+static int g_unknown_close = 0;
+static void *g_self_handle = NULL;
 static int g_atexit_registered = 0;
 
 static const char *scenario(void) {
@@ -38,7 +46,17 @@ static void report_counts(void) {
     if (!path) return;
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "{\"dlopen_calls\":%d,\"dlclose_calls\":%d}\n", g_dlopen_calls, g_dlclose_calls);
+    fprintf(
+        f,
+        "{\"open_cuda\":%d,\"close_cuda\":%d,"
+        "\"open_nvenc\":%d,\"close_nvenc\":%d,"
+        "\"open_cuvid\":%d,\"close_cuvid\":%d,"
+        "\"unknown_close\":%d}\n",
+        g_open_cuda, g_close_cuda,
+        g_open_nvenc, g_close_nvenc,
+        g_open_cuvid, g_close_cuvid,
+        g_unknown_close
+    );
     fclose(f);
 }
 
@@ -46,20 +64,40 @@ void *__real_dlopen(const char *filename, int flags);
 int __real_dlclose(void *handle);
 void *__real_dlsym(void *handle, const char *symbol);
 
+static void register_reporter(void) {
+    if (!g_atexit_registered) {
+        g_atexit_registered = 1;
+        atexit(report_counts);
+    }
+    if (!g_self_handle) {
+        g_self_handle = __real_dlopen(NULL, RTLD_NOW);
+    }
+}
+
 void *__wrap_dlopen(const char *filename, int flags) {
-    if (filename && (strstr(filename, "libcuda") || strstr(filename, "libnvidia-encode") || strstr(filename, "libnvcuvid"))) {
-        g_dlopen_calls++;
-        if (!g_atexit_registered) {
-            g_atexit_registered = 1;
-            atexit(report_counts);
-        }
-        return __real_dlopen(NULL, RTLD_NOW);
+    if (filename && strstr(filename, "libcuda")) {
+        register_reporter();
+        g_open_cuda++;
+        return &g_tok_cuda;
+    }
+    if (filename && strstr(filename, "libnvidia-encode")) {
+        register_reporter();
+        g_open_nvenc++;
+        return &g_tok_nvenc;
+    }
+    if (filename && strstr(filename, "libnvcuvid")) {
+        register_reporter();
+        g_open_cuvid++;
+        return &g_tok_cuvid;
     }
     return __real_dlopen(filename, flags);
 }
 
 int __wrap_dlclose(void *handle) {
-    g_dlclose_calls++;
+    if (handle == &g_tok_cuda) { g_close_cuda++; return 0; }
+    if (handle == &g_tok_nvenc) { g_close_nvenc++; return 0; }
+    if (handle == &g_tok_cuvid) { g_close_cuvid++; return 0; }
+    g_unknown_close++;
     return __real_dlclose(handle);
 }
 
@@ -67,9 +105,11 @@ void *__wrap_dlsym(void *handle, const char *symbol) {
     if (strcmp(scenario(), "missing_sym") == 0 && strcmp(symbol, "cuCtxCreate_v2") == 0) {
         return NULL;
     }
-    if (strcmp(symbol, "NvEncodeAPICreateInstance") == 0 ||
-        strncmp(symbol, "cuvid", 5) == 0) {
+    if (handle == &g_tok_nvenc || handle == &g_tok_cuvid) {
         return NULL;
+    }
+    if (handle == &g_tok_cuda) {
+        return __real_dlsym(g_self_handle, symbol);
     }
     return __real_dlsym(handle, symbol);
 }
@@ -106,10 +146,12 @@ CUresult cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t n) { (void)dst; (void)s
 """
 
 
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="media_dlclose_test_")
+        cls.addClassCleanup(cls._tmpdir.cleanup)
         tmp = pathlib.Path(cls._tmpdir.name)
         stub_c = tmp / "stub.c"
         stub_c.write_text(STUB_C, encoding="utf-8")
@@ -137,10 +179,6 @@ class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
                 f"compile failed ({proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmpdir.cleanup()
-
     def _run_case(self, scenario: str) -> tuple[subprocess.CompletedProcess[str], dict, dict]:
         counts_path = pathlib.Path(self._tmpdir.name) / f"counts_{scenario}.json"
         if counts_path.exists():
@@ -160,32 +198,44 @@ class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
         counts = json.loads(counts_path.read_text(encoding="utf-8"))
         return proc, payload, counts
 
-    def test_early_cuda_error_paths_close_libcuda(self) -> None:
+    def test_early_cuda_error_paths_close_libcuda_once(self) -> None:
         proc, payload, counts = self._run_case("missing_sym")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(payload["error"], "missing_cuda_symbols")
-        self.assertEqual(counts["dlopen_calls"], 1)
-        self.assertEqual(counts["dlclose_calls"], 1)
+        self.assertEqual(counts, {
+            "open_cuda": 1, "close_cuda": 1,
+            "open_nvenc": 0, "close_nvenc": 0,
+            "open_cuvid": 0, "close_cuvid": 0,
+            "unknown_close": 0,
+        })
 
         proc, payload, counts = self._run_case("ctx_fail")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(payload["error"], "cuda_init")
         self.assertEqual(payload["cu_rc"], 201)
-        self.assertEqual(counts["dlopen_calls"], 1)
-        self.assertEqual(counts["dlclose_calls"], 1)
+        self.assertEqual(counts, {
+            "open_cuda": 1, "close_cuda": 1,
+            "open_nvenc": 0, "close_nvenc": 0,
+            "open_cuvid": 0, "close_cuvid": 0,
+            "unknown_close": 0,
+        })
 
-    def test_device_name_error_and_unterminated_buffer_handled_with_balanced_dlclose(self) -> None:
+    def test_device_name_error_and_unterminated_buffer_close_each_library_once(self) -> None:
+        expected_all = {
+            "open_cuda": 1, "close_cuda": 1,
+            "open_nvenc": 1, "close_nvenc": 1,
+            "open_cuvid": 1, "close_cuvid": 1,
+            "unknown_close": 0,
+        }
         proc, payload, counts = self._run_case("name_fail")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(payload["device"], "")
-        self.assertEqual(counts["dlopen_calls"], 3)
-        self.assertEqual(counts["dlclose_calls"], 3)
+        self.assertEqual(counts, expected_all)
 
         proc, payload, counts = self._run_case("name_unterminated")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(payload["device"], "A" * 127)
-        self.assertEqual(counts["dlopen_calls"], 3)
-        self.assertEqual(counts["dlclose_calls"], 3)
+        self.assertEqual(counts, expected_all)
 
 
 if __name__ == "__main__":
