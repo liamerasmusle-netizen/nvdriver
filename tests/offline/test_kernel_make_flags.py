@@ -243,12 +243,14 @@ class KernelMakeFlagsTests(unittest.TestCase):
         )
 
     def tool_dispatch_definition(self):
-        """The production nv_rs_tool_dispatch line from the Makefile: the
+        """The production nv_rs_tool_dispatch line from utils.mk: the
         recipe lines the fixtures extract $(call) it, and the fixture
-        makefiles do not include the production Makefile."""
+        makefiles include neither the production Makefile nor utils.mk.
+        src/nvidia/Makefile dispatches its LD/OBJCOPY overrides through
+        the same definition."""
         return next(
             line
-            for line in (ROOT / "Makefile").read_text().splitlines()
+            for line in (ROOT / "utils.mk").read_text().splitlines()
             if line.startswith("nv_rs_tool_dispatch = ")
         )
 
@@ -531,6 +533,80 @@ class KernelMakeFlagsTests(unittest.TestCase):
             lines[-1],
             f"oracle={self.root}/target/gpu-stage/original-pmu-service.txt",
         )
+
+    def write_tool_recorder(self, path):
+        """A link-tool stand-in that records its arguments, one per line."""
+        path.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$RECORDED_ARGS"\n')
+        path.chmod(0o755)
+
+    def test_kernel_link_tools_dispatch_takes_a_command_or_a_spaced_executable(self):
+        # The nv-rust.o_binary and os-event audit recipes in
+        # src/nvidia/Makefile dispatch the LD and OBJCOPY overrides through
+        # nv_rs_tool_dispatch (utils.mk), the same two forms CARGO/CC take:
+        # one executable path -- which may contain spaces -- quoted as a
+        # whole, or a command with arguments split by the shell. Quoting the
+        # override as one word ("$(LD)") ran the command form only when the
+        # whole value named a program, and died with status 127 otherwise.
+        production = (ROOT / "src/nvidia/Makefile").read_text().splitlines()
+        ld_recipe = next(
+            line
+            for line in production
+            if line.startswith(
+                '\t$(call nv_rs_tool_dispatch,LD) && "$$@" -r --gc-sections'
+                ' --whole-archive "$<"'
+            )
+        )
+        objcopy_recipe = next(
+            line
+            for line in production
+            if line.startswith(
+                '\t$(call nv_rs_tool_dispatch,OBJCOPY) && "$$@" --remove-section'
+            )
+            and "os-event-production.o" in line
+        )
+        recorded = self.root / "recorded.txt"
+        self.env["RECORDED_ARGS"] = str(recorded)
+        spaced = self.root / "record tool"
+        self.write_tool_recorder(spaced)
+        plain = self.root / "record-tool"
+        self.write_tool_recorder(plain)
+        (self.root / "prereq.o").write_text("")
+        makefile = self.root / "link-tools.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"{self.tool_dispatch_definition()}\n"
+            f"ROOT := {self.root}\n"
+            f"link-test: prereq.o\n{ld_recipe}\n"
+            f"objcopy-test:\n{objcopy_recipe}\n"
+        )
+
+        def run(target, tool, value):
+            recorded.unlink(missing_ok=True)
+            return subprocess.run(
+                ["make", "-s", "-f", str(makefile), target, f"{tool}={value}"],
+                env=self.env, capture_output=True, text=True, check=False,
+                cwd=self.root, timeout=SUBPROCESS_TIMEOUT,
+            )
+
+        # A command with arguments: the override's words run ahead of the
+        # recipe's own.
+        done = run("link-test", "LD", "./record-tool -m elf_x86_64")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            recorded.read_text().splitlines()[:3],
+            ["-m", "elf_x86_64", "-r"],
+        )
+        # An executable path with a space, quoted as one word.
+        done = run("link-test", "LD", str(spaced))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(recorded.read_text().splitlines()[0], "-r")
+        # The same two forms for the audit recipe's OBJCOPY.
+        done = run("objcopy-test", "OBJCOPY", "./record-tool --preserve-dates")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(recorded.read_text().splitlines()[0], "--preserve-dates")
+        done = run("objcopy-test", "OBJCOPY", str(spaced))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(recorded.read_text().splitlines()[0], "--remove-section=.llvmbc")
 
 
 if __name__ == "__main__":

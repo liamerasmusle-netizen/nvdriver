@@ -43,8 +43,9 @@ endef
 # form -- the shell looks for one program named "env CARGO_NET_OFFLINE=true
 # cargo" and fails with status 127. Recipes chain the dispatch with && and
 # put any environment assignments on the final "$@" command, where the
-# tool actually runs.
-nv_rs_tool_dispatch = nv_rs_tool=$(call nv_rs_shell_quote,$($(1))) && { if [ -x "$$nv_rs_tool" ]; then set -- "$$nv_rs_tool"; else set -- $$nv_rs_tool; fi; }
+# tool actually runs. The definition lives in utils.mk beside
+# nv_rs_shell_quote: src/nvidia/Makefile includes utils.mk and dispatches
+# its LD/OBJCOPY overrides through the same helper.
 # TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
 TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
 # NV_RS_UVM_ABI_620 (620 bridge layouts) is derived once in utils.mk from this

@@ -70,13 +70,16 @@ uid=$(id -u 2>/dev/null || echo 0)
 # directory is safe (the files live at the resolved location); a plain TMPDIR
 # that is a symlink into a spaced directory is not; and a relative TMPDIR
 # would resolve differently once kbuild changes directories, so the result is
-# absolute and space-free.
+# absolute and space-free -- and free of the other two characters kbuild
+# rejects in M= ('%' and ':'): a resolved base holding any of them falls back
+# to /tmp as well, or the mirror path built from it would violate the
+# documented M= contract.
 safe_tmp_base() {
 	b=${TMPDIR:-/tmp}
 	mkdir -p -- "$b"
 	resolved=$(realpath "$b" 2>/dev/null) || resolved=$b
 	case $resolved in
-	*[[:space:]]*) b=/tmp ;;
+	*[[:space:]]*|*:*|*%*) b=/tmp ;;
 	*) b=$resolved ;;
 	esac
 	d=$b
@@ -272,6 +275,14 @@ sync)
 	# rule mirror applies to its src.
 	real=$(abs_path "$real")
 	real_dir=$(realpath -- "$real" 2>/dev/null) || real_dir=$real
+	# The manifest is the ledger sync appends to and unsync removes by path:
+	# a symlink there would send the touch and every >> append below through
+	# a target the checkout does not own, writing artifact records into a
+	# user file. A manifest must be a regular file or absent.
+	if [ -L "$real/$manifest" ] || { [ -e "$real/$manifest" ] && [ ! -f "$real/$manifest" ]; }; then
+		echo "kbuild_m.sh: $real/$manifest is not a regular file; refusing to write through it" >&2
+		exit 1
+	fi
 	if [ -n "$scope" ]; then
 		if [ ! -d "$dst/$scope" ]; then
 			echo "kbuild_m.sh: mirror $dst has no directory $scope to sync" >&2
@@ -293,7 +304,9 @@ sync)
 	# THROUGH a destination symlink, clobbering its target while the
 	# manifest records the link -- so a destination is safe to overwrite
 	# only when it is a regular file an earlier sync recorded; a symlink
-	# (recorded or not) and any unrecorded file are refused.
+	# (recorded or not) and any unrecorded file are refused. The copy loop
+	# re-checks the recorded digest before overwriting such a file, so a
+	# replacement made after the recording survives too (see below).
 	collisions=$(cd "$dst" && find "$scan_root" -type f ! -name "$manifest" | sed 's|^\./||' | while IFS= read -r rel; do
 		if [ -L "$real/$rel" ] \
 			|| { [ -e "$real/$rel" ] \
@@ -410,6 +423,36 @@ sync)
 				rc=1
 				continue
 			fi
+			# The collision guard admits an existing regular destination
+			# only because the manifest records it as the output an
+			# earlier sync published. Overwrite it only while its
+			# content still matches that recorded digest: a user file
+			# that replaced the artifact stays put and the batch
+			# fails -- unsync already spares such a replacement, and
+			# a silent overwrite here would destroy what the clean
+			# keeps. A rebuilt output still matches its last recorded
+			# digest, so the normal rebuild path is unchanged.
+			dest="$NV_RS_SYNC_REAL/$rel"
+			if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+				# The last recorded digest for this path (a rebuilt
+				# artifact appends a newer entry; the loop keeps the
+				# last match). Split on the literal tab, the same
+				# idiom unsync uses -- no quotes needed inside the
+				# single-quoted batch program.
+				rec=
+				while IFS= read -r line; do
+					[ -n "$line" ] || continue
+					if [ "${line#*	}" = "$rel" ]; then
+						rec=${line%%	*}
+					fi
+				done <"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST" 2>/dev/null
+				cur=$(cksum <"$dest" 2>/dev/null) || cur=
+				if [ "${cur%%[!0-9]*}" != "$rec" ]; then
+					echo "kbuild_m.sh: $dest no longer matches its recorded artifact; not overwriting it (remove or restore it, then re-run sync)" >&2
+					rc=1
+					continue
+				fi
+			fi
 			if cp -p -- "$f" "$stage/${rel##*/}" && mv -Tf -- "$stage/${rel##*/}" "$NV_RS_SYNC_REAL/$rel"; then
 				if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
 					:
@@ -466,6 +509,14 @@ unsync)
 	# a direct invocation with a missing mirror reaches this.
 	if [ ! -d "$dst" ]; then
 		echo "kbuild_m.sh: mirror $dst is missing; leaving $real/$manifest and its artifacts in place for a retry" >&2
+		exit 1
+	fi
+	# The manifest loop below lets the ledger decide what gets removed: a
+	# symlinked manifest would let a target outside the checkout drive that
+	# decision. Require a regular file or absence, as sync does before it
+	# writes.
+	if [ -L "$real/$manifest" ] || { [ -e "$real/$manifest" ] && [ ! -f "$real/$manifest" ]; }; then
+		echo "kbuild_m.sh: $real/$manifest is not a regular file; refusing to clean through it" >&2
 		exit 1
 	fi
 	# The physical real tree: the manifest loop below checks recorded paths
@@ -632,6 +683,12 @@ unsync)
 	# build directories at the mirror root, real entries kbuild's own find
 	# already removes). The repo src/ link sits next to the kernel-open root,
 	# outside `.`, so the sweep never walks into the real source tree.
+	# Module.symvers joins the list even though kbuild removes it with $(RM)
+	# rather than its find: a checkout built before it moved to a spaced path
+	# carries the real file, the mirror represents it as a link, and clean
+	# unlinking the link leaves the real file behind -- sync never records
+	# it (find -type f does not match the link) and the manifest cannot
+	# spare what it never saw. The guards below still apply to it.
 	#
 	# Every match is decided on its RESOLVED target, not on the matched
 	# path's own shape: a root-level entry can be a link back into the real
@@ -668,7 +725,7 @@ unsync)
 		-o -name '.*.d' -o -name '.*.tmp' -o -name '*.mod.c' -o -name '*.mod.S' \
 		-o -name '*.lex.c' -o -name '*.tab.[ch]' \
 		-o -name '*.asn1.[ch]' \
-		-o -name '*.symtypes' -o -name 'modules.order' \
+		-o -name '*.symtypes' -o -name 'modules.order' -o -name 'Module.symvers' \
 		-o -name '*.c.[012]*.*' \
 		-o -name '*.ll' \
 		-o -name '*.gcno' \

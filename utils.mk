@@ -1,6 +1,20 @@
 # GNU Make's $(shell) does not receive newly exported command-line variables.
 # Single-quote each resolved Make value, including literal quotes/dollars/newlines.
 nv_rs_shell_quote = '$(subst ','"'"',$(1))'
+# A tool override (CARGO, REA_PYTHON, RUSTC, CC, LD, OBJCOPY) is either one
+# executable path -- which may itself contain spaces or an apostrophe -- or a
+# command with arguments (ccache gcc -m64, env CARGO_NET_OFFLINE=true cargo).
+# nv_rs_shell_quote carries the whole value through the shell intact; this
+# dispatch loads it into the recipe shell's positional parameters: the whole
+# value as one quoted word when it names an executable, the shell's own split
+# into command and arguments otherwise. Quoting the override as a single word
+# ("$(CARGO)") breaks the command form -- the shell looks for one program
+# named "env CARGO_NET_OFFLINE=true cargo" and fails with status 127. Recipes
+# chain the dispatch with && and put any environment assignments on the final
+# "$$@" command, where the tool actually runs. It lives here, not in the top
+# Makefile, because src/nvidia/Makefile includes utils.mk and dispatches its
+# LD/OBJCOPY overrides through it too.
+nv_rs_tool_dispatch = nv_rs_tool=$(call nv_rs_shell_quote,$($(1))) && { if [ -x "$$nv_rs_tool" ]; then set -- "$$nv_rs_tool"; else set -- $$nv_rs_tool; fi; }
 # Backslash-escape spaces so a path stays one word where GNU make splits on
 # whitespace (include directives, rule targets, prerequisites). Repeated on
 # purpose: the top-level Makefile and src/nvidia/Makefile must define it before

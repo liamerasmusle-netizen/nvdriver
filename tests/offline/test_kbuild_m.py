@@ -455,10 +455,17 @@ class KbuildMTests(unittest.TestCase):
         )
         self.assertFalse((real / ".kbuild-sync-manifest").exists())
 
-        # Once the manifest records the path as an earlier sync's output,
-        # the same destination is overwritten normally. Entries are
-        # "<cksum><TAB><path>"; the guard only reads the path field.
-        (real / ".kbuild-sync-manifest").write_text("0\tuvm_bridge/Module.symvers\n")
+        # Once the manifest records the path as an earlier sync's output --
+        # and the file still matches that record -- the same destination is
+        # overwritten normally. Entries are "<cksum><TAB><path>"; the guard
+        # reads the path field and the copy loop the digest (a replacement
+        # made after the record is refused -- see the test below).
+        digest = subprocess.run(
+            ["cksum"], input="tracked source\n", capture_output=True, text=True
+        ).stdout.split()[0]
+        (real / ".kbuild-sync-manifest").write_text(
+            f"{digest}\tuvm_bridge/Module.symvers\n"
+        )
         synced = self.run_script("sync", str(mirror), str(real))
         self.assertEqual(synced.returncode, 0, synced.stderr)
         self.assertEqual(
@@ -1408,6 +1415,123 @@ class KbuildMTests(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage", result.stderr)
+
+    def test_a_colon_or_percent_in_tmpdir_falls_back_to_tmp(self) -> None:
+        # kbuild rejects ':' and '%' in M= as well as whitespace, and the
+        # mirror path is built from the resolved TMPDIR base: a base holding
+        # either character must fall back to /tmp like a spaced one, or the
+        # returned M= path violates the documented kernel contract.
+        repo = self.make_repo(self.tmp, "colon repo")
+        for name in ("tmp:dir", "tmp%dir"):
+            base = self.tmp / name
+            base.mkdir()
+            base.chmod(0o700)
+            result = self.run_script(
+                "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge",
+                tmpdir=str(base),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mirror = Path(result.stdout.strip())
+            self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+            self.assertFalse(str(mirror).startswith(str(base) + os.sep))
+            self.assertEqual(mirror.parent.parent, Path("/tmp"))
+
+    def test_sync_and_unsync_refuse_a_symlinked_manifest(self) -> None:
+        # The manifest is the ledger sync appends to and unsync removes by
+        # path. A symlink there would send the touch and the >> appends
+        # through a target the checkout does not own, writing artifact
+        # records into a user file -- and would let that target drive what
+        # unsync removes. Both modes refuse it before any write.
+        repo = self.make_repo(self.tmp, "plain repo")
+        real = repo / "kernel-open"
+        mirror = self.tmp / "manifest-mirror"
+        (mirror / "uvm_bridge").mkdir(parents=True)
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("symvers\n")
+        outside = self.tmp / "outside.txt"
+        outside.write_text("user file\n")
+        (real / ".kbuild-sync-manifest").symlink_to(outside)
+
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertIn("not a regular file", synced.stderr)
+        self.assertEqual(outside.read_text(), "user file\n")
+        self.assertFalse(
+            any(p.name.startswith(".kbuild-sync-stage.") for p in real.iterdir())
+        )
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertNotEqual(unsynced.returncode, 0)
+        self.assertIn("not a regular file", unsynced.stderr)
+        self.assertEqual(outside.read_text(), "user file\n")
+
+    def test_sync_refuses_a_recorded_artifact_the_user_replaced(self) -> None:
+        # The collision guard admits an existing regular destination because
+        # the manifest records it, but the record can predate a user
+        # replacement. Overwriting it silently would destroy what unsync
+        # spares -- the two commands must agree: sync refuses the file while
+        # its content no longer matches the recorded digest, and publishes
+        # again once it does.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        real = repo / "kernel-open"
+
+        artifact = mirror / "uvm_bridge" / "Module.symvers"
+        artifact.write_text("build-v1\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        published = real / "uvm_bridge" / "Module.symvers"
+        self.assertEqual(published.read_text(), "build-v1\n")
+
+        # A rebuild lands in the mirror while the user holds a replaced copy
+        # in the checkout: the batch fails and the replacement survives.
+        artifact.write_text("build-v2\n")
+        published.write_text("user-content\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no longer matches its recorded artifact", done.stderr)
+        self.assertEqual(published.read_text(), "user-content\n")
+
+        # Restored to the recorded content, the sync proceeds and publishes
+        # the rebuild.
+        published.write_text("build-v1\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(published.read_text(), "build-v2\n")
+
+    def test_unsync_removes_a_preexisting_module_symvers_behind_a_mirror_link(self) -> None:
+        # A checkout built before it moved to a spaced path carries a real
+        # Module.symvers; the mirror represents it as a link, sync never
+        # records the link (find -type f), and kbuild's clean unlinking the
+        # mirror's copy leaves the real file behind. The sweep's patterns
+        # must cover it, with the existing guards intact.
+        repo = self.make_repo(self.tmp, "moved repo")
+        real = repo / "kernel-open"
+        (real / "Module.symvers").write_text("0x1234\tnvidia\tEXPORT_SYMBOL\n")
+        result = self.run_script(
+            "mirror", str(real), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        self.assertTrue((mirror / "Module.symvers").is_symlink())
+
+        done = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((real / "Module.symvers").exists())
+
+        # Control: the checkout's own artifact-named symlink is preserved --
+        # the sweep resolves the mirror's link to it and spares the target.
+        target = real / "nvidia" / "pci_driver.c"
+        (real / "Module.symvers").symlink_to(target)
+        done = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((real / "Module.symvers").is_symlink())
+        self.assertTrue(target.is_file())
 
 
 if __name__ == "__main__":
