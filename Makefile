@@ -304,6 +304,7 @@ check-maintainer:
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_fbq_binary.py
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_FBQ_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-fbq.txt" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$$@" test -p nv-rs-core --lib pmu_fbq -- --include-ignored
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_sample_rings_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_vf_curve_binary.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_service_binary.py
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$$@" test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$$@" test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored
