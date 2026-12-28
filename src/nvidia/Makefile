@@ -22,7 +22,11 @@ ifneq ($(shell compiler=$$($(if $(filter undefined,$(origin PATH)),,PATH=$(call 
 $(error rustc not found (set RUSTC to an executable compiler or add rustc to PATH))
 endif
 endif
-RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
+# The sysroot flag is appended after the filtering, not carried through it:
+# make's list functions would collapse the consecutive spaces a spaced
+# repository path holds inside the quoted flag (NV_RS_SYSROOT_FLAG in
+# utils.mk; empty on the other targets).
+RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) $(NV_RS_SYSROOT_FLAG) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
 OUT_ESC := $(call nv_rs_make_escape,$(OUT))
 RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)

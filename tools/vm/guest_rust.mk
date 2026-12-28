@@ -56,7 +56,10 @@ endif
 include $(ROOT_ESC)/utils.mk
 export RUSTC
 
-override RUST_GUEST_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) \
+# The sysroot flag (NV_RS_SYSROOT_FLAG in utils.mk; empty for the guest's
+# x86-64 target) is appended after the filtering -- make's list functions
+# would collapse the consecutive spaces a spaced path holds inside it.
+override RUST_GUEST_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) $(NV_RS_SYSROOT_FLAG) \
     --cfg=nv_rs_edu_guest -C embed-bitcode=yes \
     -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096
 

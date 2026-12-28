@@ -268,6 +268,31 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertNotIn("sanitizer=shadow-call-stack", flags)
         self.assertNotIn("target-feature=+reserve-x18", flags)
 
+    def test_arm64_sysroot_flag_survives_consecutive_spaces(self):
+        # A repository path with consecutive spaces: the sysroot flag must
+        # not pass through make's list functions. filter-out splits on
+        # every whitespace run, so the double space inside the quoted flag
+        # would collapse and rustc would look in a different directory.
+        self.configure_arm64_scs()
+        spaced = self.root / "repo  spaced"
+        shutil.copytree(self.root, spaced,
+                        ignore=shutil.ignore_patterns("repo  spaced"))
+        library = spaced / "kernel-open/nvidia/libnv_rs_abi.rlib"
+        done = subprocess.run(
+            ["make", "-C", str(spaced / "src/nvidia"), str(library)],
+            env=self.env, capture_output=True, text=True, check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        flags = library.read_text().splitlines()
+        sysroots = [f for f in flags if f.startswith("--sysroot=")]
+        self.assertEqual(len(sysroots), 1, flags)
+        root = Path(sysroots[0].split("=", 1)[1].strip("'"))
+        self.assertIn("repo  spaced", str(root),
+                      "the consecutive spaces collapsed in the sysroot flag")
+        core = root / "lib/rustlib/aarch64-unknown-none/lib/libcore.rlib"
+        self.assertTrue(core.is_file(), f"the sysroot resolved to {root}")
+
     def pci_fixtures_recipe(self):
         """The host-adapter CC recipe line, extracted from the production
         Makefile so the test drives the real text, not a copy of it."""

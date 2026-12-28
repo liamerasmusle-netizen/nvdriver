@@ -41,7 +41,10 @@ ROOT_ESC := $(call nv_rs_make_escape,$(ROOT))
 RUST_RECEIPT_DIR := $(ROOT)/target/gpu-arch-codegen
 include $(ROOT_ESC)/utils.mk
 OUT := $(ROOT)/target/gpu-arch-codegen
-COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes
+# The sysroot flag (NV_RS_SYSROOT_FLAG in utils.mk; empty on x86-64) is
+# appended after the filtering -- make's list functions would collapse the
+# consecutive spaces a spaced path holds inside the quoted flag.
+COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) $(NV_RS_SYSROOT_FLAG) -C embed-bitcode=yes
 KERNEL_RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)
 .PHONY: audit
 audit: $(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY))

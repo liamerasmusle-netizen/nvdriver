@@ -232,9 +232,14 @@ ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
 # The configuration key above already includes the compiler and target flags.
 NV_RS_ARM_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot
 NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
-# Single-quote the sysroot path: RUST_KERNEL_FLAGS reaches recipes unquoted, so
-# a spaced repository path must stay one shell word for rustc --sysroot.
-RUST_KERNEL_FLAGS += --sysroot='$(NV_RS_ARM_SYSROOT)'
+# Single-quote the sysroot path: the flag reaches recipes unquoted, so a
+# spaced repository path must stay one shell word for rustc --sysroot. The
+# flag is kept OUT of RUST_KERNEL_FLAGS: every consumer builds its list
+# through $(filter-out ...), and make's list functions split on whitespace --
+# a repository path with consecutive spaces would collapse inside the
+# quoted flag and rustc would look in a different directory. Consumers
+# append $(NV_RS_SYSROOT_FLAG) after filtering, unchanged.
+NV_RS_SYSROOT_FLAG := --sysroot='$(NV_RS_ARM_SYSROOT)'
 # Build in a private directory so stale archives cannot enter this sysroot.
 # Enough codegen units keep the weak C builtins in separable archive members
 # for prepare_kernel_archive.py. Never change rustup's installed libraries.
