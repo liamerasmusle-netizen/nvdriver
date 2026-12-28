@@ -1,11 +1,11 @@
 # make splits MAKEFILE_LIST into words on plain spaces, so dir/lastword
 # shred a -f path that contains spaces; patsubst matches within each word
 # and reassembles the remainder (the same problem tools/vm/guest_rust.mk
-# solves the same way). The reassembled words form the right STRING, so it
-# must not go through $(abspath) word by word -- abspath would resolve each
-# fragment against the cwd and splice them with a plain space. An absolute
-# path is used as given; a relative -f resolves against the working
-# directory.
+# solves the same way). The reassembled words form the right STRING: an
+# absolute path is used as given, and a relative -f (bare, spaced or
+# neither) resolves against the working directory through ONE quoted shell
+# cd -- $(abspath) would resolve the fragments as separate words and splice
+# them with a plain space ("my dir" -> /cwd/my /cwd/dir).
 # An exported MAKEFILES puts its files at the head of MAKEFILE_LIST and the
 # patsubst would keep their words in ROOT; filter-out drops those entries
 # (exact word matches), and a caller that cannot rely on that (a MAKEFILES
@@ -16,7 +16,7 @@
 # it becomes ".", which the guard below resolves against the cwd.
 ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(patsubst %/tests/software-manager/codegen.mk,%,$(patsubst tests/software-manager/codegen.mk,.,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST)))))
 ifeq ($(filter /%,$(ROOT)),)
-ROOT := $(abspath $(ROOT))
+ROOT := $(shell CDPATH= cd -- "$(ROOT)" 2>/dev/null && pwd -P)
 endif
 # GNU make splits include directives, rule targets and prerequisites on
 # whitespace, so this file's own include line and the sysroot-ready target

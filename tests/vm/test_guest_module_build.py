@@ -107,6 +107,11 @@ class GuestModuleBuildTests(unittest.TestCase):
             # kbuild runs.
             (out / "build-product").mkdir(parents=True)
             (out / "build-product" / "config.json").write_text("{}\n")
+            # And a stray directory an interrupted in-place build could
+            # leave: the staging copy skips directories in general, not
+            # only the named receipt one.
+            (out / ".tmp_versions").mkdir()
+            (out / ".tmp_versions" / "btest.symvers").write_text("x\n")
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
             for name in ("gcc", "ld", "objcopy", "python3"):

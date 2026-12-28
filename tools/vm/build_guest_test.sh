@@ -332,6 +332,11 @@ if [ "$vm_spaced" = 1 ]; then
         case $name in
         .build.lock|.hash.*|*.receipt*|*.tmp.*|build-product) continue ;;
         esac
+        # Any other directory is the same: an interrupted or failed
+        # in-place build can leave .tmp_versions behind, and a spaced
+        # checkout activates staging. The inputs are flat files; a
+        # directory is never one of them.
+        [ -d "$entry" ] && continue
         copy_if_changed "$entry" "$VM_BUILD/$name"
     done
 fi

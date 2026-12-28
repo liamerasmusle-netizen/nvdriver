@@ -234,6 +234,23 @@ class KernelMakeFlagsTests(unittest.TestCase):
                         )
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("sysroot ready", result.stderr)
+                        if base != self.root:
+                            # A relative -f whose path contains spaces:
+                            # ROOT derives to "space repo" and must resolve
+                            # through ONE quoted shell cd -- abspath would
+                            # resolve the fragments as separate words and
+                            # splice them with a plain space.
+                            result = subprocess.run(
+                                ["make", "-f",
+                                 "space repo/tests/software-manager/codegen.mk"],
+                                cwd=self.root,
+                                env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra,
+                                         MAKEFILES=str(shared)),
+                                capture_output=True, text=True,
+                                check=False, timeout=SUBPROCESS_TIMEOUT,
+                            )
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("sysroot ready", result.stderr)
 
     def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
         self.configure_arm64_scs()
