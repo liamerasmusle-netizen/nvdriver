@@ -251,6 +251,30 @@ class KernelMakeFlagsTests(unittest.TestCase):
                             )
                             self.assertNotEqual(result.returncode, 0)
                             self.assertIn("sysroot ready", result.stderr)
+                            # An absolute -f whose path contains CONSECUTIVE
+                            # spaces: make's list functions collapse them
+                            # inside the ROOT derivation, and the include of
+                            # utils.mk would point at a directory that does
+                            # not exist.
+                            dbl = self.root / "repo  spaced"
+                            shutil.copytree(
+                                self.root, dbl,
+                                ignore=shutil.ignore_patterns(
+                                    "repo  spaced", "space repo"),
+                            )
+                            (dbl / "tests/software-manager").mkdir(
+                                parents=True, exist_ok=True)
+                            shutil.copyfile(ROOT / path, dbl / path)
+                            result = subprocess.run(
+                                ["make", "-f", str(dbl / path)],
+                                cwd=self.root,
+                                env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra,
+                                         MAKEFILES=str(shared)),
+                                capture_output=True, text=True,
+                                check=False, timeout=SUBPROCESS_TIMEOUT,
+                            )
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("sysroot ready", result.stderr)
 
     def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
         self.configure_arm64_scs()

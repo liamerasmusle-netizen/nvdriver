@@ -1,18 +1,33 @@
 # The EDU guest must obey the same target-kernel code generation contract.
-# make splits MAKEFILE_LIST into words on plain spaces, so dir/lastword shred a
-# -f path that contains spaces (build_guest_test.sh passes this file's absolute
-# path); patsubst matches within each word and reassembles the remainder.
-# The caller that knows the repository root (build_guest_test.sh) passes
-# it as NV_RS_GUEST_ROOT: an exported MAKEFILES puts its files at the head
-# of MAKEFILE_LIST, and the patsubst fallback below would keep their words
-# in ROOT. filter-out drops the MAKEFILES entries (exact word matches) so
-# the fallback stays right for a direct -f invocation too; a MAKEFILES path
-# containing spaces splits into words that no longer match exactly -- there
-# the explicit root is the answer. The inner patsubst maps the bare relative
-# form ('make -f tools/vm/guest_rust.mk' from the repository root -- a
-# filename with no preceding separator the %/ pattern cannot match) onto
-# ".", so the include and the recipes resolve against the cwd.
-override ROOT := $(if $(NV_RS_GUEST_ROOT),$(NV_RS_GUEST_ROOT),$(patsubst %/tools/vm/guest_rust.mk,%,$(patsubst tools/vm/guest_rust.mk,.,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST)))))
+# The ROOT derivation must not pass MAKEFILE_LIST through make's list
+# functions: they split on every whitespace run and rejoin with single
+# spaces, so dir/lastword shred a spaced -f path (build_guest_test.sh
+# passes this file's absolute path) into words and patsubst/filter-out
+# collapse the consecutive spaces a "repo  spaced" checkout holds. The
+# shell strips this file's own suffix from the END of the list string as
+# plain text -- the last entry is always this file's -- removes a leading
+# MAKEFILES prefix, and maps the bare relative form ('make -f
+# tools/vm/guest_rust.mk' from the repository root) onto ".". The caller
+# that knows the repository root (build_guest_test.sh) passes it as
+# NV_RS_GUEST_ROOT; so does any caller that prefers to be explicit (a
+# MAKEFILES path with spaces).
+# The quoting is utils.mk's, bootstrapped before the include below for the
+# same reason nv_rs_make_escape is repeated there.
+nv_rs_boot_quote = '$(subst ','"'"',$(1))'
+# (No case statements inside: make scans the $(shell) argument's raw text
+# for the matching parenthesis, and a case pattern's ")" would end it. The
+# prefix pattern is unquoted because make hands the shell a backslash-escaped
+# quote as a literal character, which would never match; a MAKEFILES path
+# holding glob characters is the NV_RS_GUEST_ROOT case.)
+override ROOT := $(if $(NV_RS_GUEST_ROOT),$(NV_RS_GUEST_ROOT),$(shell \
+	v=$(call nv_rs_boot_quote,$(MAKEFILE_LIST)); \
+	mf=$(call nv_rs_boot_quote,$(MAKEFILES)); \
+	suf='/tools/vm/guest_rust.mk'; \
+	t="$${v%$$suf}"; [ "$$t" = "$$v" ] || v="$$t"; \
+	suf="$${suf#/}"; t="$${v%$$suf}"; [ "$$t" = "$$v" ] || v="$$t"; \
+	pfx="$$mf "; t="$${v#$$pfx}"; [ "$$t" = "$$v" ] || v="$$t"; \
+	[ -n "$$v" ] || v='.'; \
+	printf '%s\n' "$$v"))
 # Space escaping for make's filename contexts (the include directive below):
 # the same definition as in the top-level Makefile, repeated here because this
 # file's own include line needs it before utils.mk loads (as in src/nvidia/Makefile).

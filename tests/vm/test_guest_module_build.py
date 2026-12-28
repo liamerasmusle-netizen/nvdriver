@@ -272,6 +272,27 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((external_target / "vm-module" / "rust-flags.txt").is_file())
 
+            # An absolute -f whose path contains consecutive spaces: the
+            # ROOT fallback must not pass MAKEFILE_LIST through make's list
+            # functions -- they collapse the double space and the include of
+            # utils.mk would fail.
+            dbl_scratch = scratch / "dbl"
+            dbl_scratch.mkdir()
+            dbl_checkout, _, _, dbl_target = self._setup_checkout(
+                dbl_scratch, with_src=False, name="base  repo"
+            )
+            (dbl_target / "vm-module").mkdir(parents=True)
+            result = subprocess.run(
+                ["sh", "-c",
+                 'exec 9>>"target/vm-module/.build.lock"; flock 9; '
+                 'exec make --no-print-directory -f "$1" flags', "sh",
+                 str(dbl_checkout / "tools/vm/guest_rust.mk")],
+                cwd=dbl_checkout, env=make_env(unsafe),
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((dbl_target / "vm-module" / "rust-flags.txt").is_file())
+
     def test_external_target_uses_guest_kernel_header_probes(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as work:
             scratch = Path(work)

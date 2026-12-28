@@ -1,20 +1,32 @@
-# make splits MAKEFILE_LIST into words on plain spaces, so dir/lastword
-# shred a -f path that contains spaces; patsubst matches within each word
-# and reassembles the remainder (the same problem tools/vm/guest_rust.mk
-# solves the same way). The reassembled words form the right STRING: an
-# absolute path is used as given, and a relative -f (bare, spaced or
-# neither) resolves against the working directory through ONE quoted shell
-# cd -- $(abspath) would resolve the fragments as separate words and splice
-# them with a plain space ("my dir" -> /cwd/my /cwd/dir).
-# An exported MAKEFILES puts its files at the head of MAKEFILE_LIST and the
-# patsubst would keep their words in ROOT; filter-out drops those entries
-# (exact word matches), and a caller that cannot rely on that (a MAKEFILES
-# path with spaces) passes the root as NV_RS_CODEGEN_ROOT. The inner
-# patsubst handles the bare relative form -- the documented invocation is
-# 'make -f tests/software-manager/codegen.mk' from the repository root, a
-# filename with no preceding separator that the %/ pattern cannot match;
-# it becomes ".", which the guard below resolves against the cwd.
-ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(patsubst %/tests/software-manager/codegen.mk,%,$(patsubst tests/software-manager/codegen.mk,.,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST)))))
+# The ROOT derivation must not pass MAKEFILE_LIST through make's list
+# functions: they split on every whitespace run and rejoin with single
+# spaces, so dir/lastword shred a spaced -f path into words and
+# patsubst/filter-out collapse the consecutive spaces a "repo  spaced"
+# checkout holds. The shell strips this file's own suffix from the END of
+# the list string as plain text -- the last entry is always this file's --
+# removes a leading MAKEFILES prefix, and maps the bare relative form (the
+# documented 'make -f tests/software-manager/codegen.mk' from the
+# repository root) onto "."; the guard below resolves a relative result
+# against the working directory through ONE quoted shell cd ($(abspath)
+# would resolve its words separately). A caller that prefers to be explicit
+# -- or a MAKEFILES path with spaces -- passes NV_RS_CODEGEN_ROOT.
+# The quoting is utils.mk's, bootstrapped before the include below for the
+# same reason nv_rs_make_escape is repeated there.
+nv_rs_boot_quote = '$(subst ','"'"',$(1))'
+# (No case statements inside: make scans the $(shell) argument's raw text
+# for the matching parenthesis, and a case pattern's ")" would end it. The
+# prefix pattern is unquoted because make hands the shell a backslash-escaped
+# quote as a literal character, which would never match; a MAKEFILES path
+# holding glob characters is the NV_RS_CODEGEN_ROOT case.)
+ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(shell \
+	v=$(call nv_rs_boot_quote,$(MAKEFILE_LIST)); \
+	mf=$(call nv_rs_boot_quote,$(MAKEFILES)); \
+	suf='/tests/software-manager/codegen.mk'; \
+	t="$${v%$$suf}"; [ "$$t" = "$$v" ] || v="$$t"; \
+	suf="$${suf#/}"; t="$${v%$$suf}"; [ "$$t" = "$$v" ] || v="$$t"; \
+	pfx="$$mf "; t="$${v#$$pfx}"; [ "$$t" = "$$v" ] || v="$$t"; \
+	[ -n "$$v" ] || v='.'; \
+	printf '%s\n' "$$v"))
 ifeq ($(filter /%,$(ROOT)),)
 ROOT := $(shell CDPATH= cd -- "$(ROOT)" 2>/dev/null && pwd -P)
 endif
