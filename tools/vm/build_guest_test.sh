@@ -279,19 +279,43 @@ case $OUT$vm_out_real in
 *[[:space:]]*|*:*|*%*) vm_spaced=1 ;;
 esac
 if [ "$vm_spaced" = 1 ]; then
+    vm_uid=$(id -u 2>/dev/null || echo 0)
     vm_base=${TMPDIR:-/tmp}
+    # Created with an explicit 0700: a default mkdir under umask 0002 yields
+    # 0775, and the ancestor walk below would refuse a base this invocation
+    # just created. An existing directory keeps its mode.
+    mkdir -p -m 0700 -- "$vm_base" 2>/dev/null || vm_base=/tmp
     vm_resolved=$(realpath "$vm_base" 2>/dev/null) || vm_resolved=$vm_base
     case $vm_resolved in
     *[[:space:]]*|*:*|*%*) vm_base=/tmp ;;
     *) vm_base=$vm_resolved ;;
     esac
-    vm_uid=$(id -u 2>/dev/null || echo 0)
+    # The same ancestor walk kbuild_m.sh's safe_tmp_base applies: in a
+    # group/other-writable directory without the sticky bit another local
+    # account can rename the staging directory after the check below passes
+    # and have kbuild read its planted rules as the builder (CWE-367), and
+    # an ancestor owned by anyone other than the builder or root has write
+    # access whatever its mode. An unsafe chain falls back to /tmp.
+    d=$vm_base
+    while :; do
+        if [ -n "$(find "$d" -maxdepth 0 \( -perm -g+w -o -perm -o+w \) ! -perm -1000 2>/dev/null)" ] \
+            || [ -z "$(find "$d" -maxdepth 0 \( -uid "$vm_uid" -o -uid 0 \) 2>/dev/null)" ]; then
+            vm_base=/tmp
+            break
+        fi
+        [ "$d" = / ] && break
+        d=${d%/*}
+        [ -n "$d" ] || d=/
+    done
     vm_sum=$(printf '%s' "$vm_out_real" | cksum | tr -d ' ')
     VM_BUILD="$vm_base/nvdriver-vm-module-$vm_uid-$vm_sum"
     mkdir -m 0700 -- "$VM_BUILD" 2>/dev/null || :
-    if [ ! -d "$VM_BUILD" ] || [ -L "$VM_BUILD" ] \
-        || [ -z "$(find "$VM_BUILD" -maxdepth 0 -uid "$vm_uid" ! -perm -g+w ! -perm -o+w 2>/dev/null)" ]; then
-        echo "error: $VM_BUILD exists and is not a real directory owned by uid $vm_uid without group/other write" >&2
+    if [ ! -d "$VM_BUILD" ] || [ -L "$VM_BUILD" ]; then
+        echo "error: could not create the staging directory $VM_BUILD under $vm_base" >&2
+        exit 1
+    fi
+    if [ -z "$(find "$VM_BUILD" -maxdepth 0 -uid "$vm_uid" ! -perm -g+w ! -perm -o+w 2>/dev/null)" ]; then
+        echo "error: $VM_BUILD is not owned by uid $vm_uid or is writable by group/other; remove it and retry" >&2
         exit 1
     fi
     for entry in "$OUT"/* "$OUT"/.[!.]*; do

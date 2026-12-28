@@ -14,7 +14,7 @@ SUBPROCESS_TIMEOUT = 60
 
 class KernelMakeFlagsTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name)
         for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py",
@@ -188,22 +188,33 @@ class KernelMakeFlagsTests(unittest.TestCase):
             'grep -q -- "-Z fixed-x18" "$lib/libcore.rlib"\n'
             'echo "sysroot ready" >&2\nexit 42\n'
         )
-        for path, command, extra in (
-            ("tests/software-manager/codegen.mk", ["make", "-f"], ""),
-            ("tools/test_gpu_arch_codegen.sh", ["sh"], "-Cdebuginfo=0"),
-        ):
-            with self.subTest(path=path):
-                script = self.root / path
-                script.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / path, script)
-                result = subprocess.run(
-                    [*command, str(script)], cwd=self.root,
-                    env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra),
-                    capture_output=True, text=True,
-                    check=False, timeout=SUBPROCESS_TIMEOUT,
+        for base in (self.root, None):
+            if base is None:
+                # The same two entry points from a checkout whose path
+                # contains spaces: their own include line and the
+                # sysroot-ready target/prerequisite must survive make's
+                # whitespace splitting, not only utils.mk's.
+                base = self.root / "space repo"
+                shutil.copytree(
+                    self.root, base,
+                    ignore=shutil.ignore_patterns("space repo"),
                 )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("sysroot ready", result.stderr)
+            for path, command, extra in (
+                ("tests/software-manager/codegen.mk", ["make", "-f"], ""),
+                ("tools/test_gpu_arch_codegen.sh", ["sh"], "-Cdebuginfo=0"),
+            ):
+                with self.subTest(path=str(base.relative_to(self.root)) + "/" + path):
+                    script = base / path
+                    script.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ROOT / path, script)
+                    result = subprocess.run(
+                        [*command, str(script)], cwd=self.root,
+                        env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra),
+                        capture_output=True, text=True,
+                        check=False, timeout=SUBPROCESS_TIMEOUT,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("sysroot ready", result.stderr)
 
     def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
         self.configure_arm64_scs()

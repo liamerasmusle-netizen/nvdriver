@@ -76,7 +76,12 @@ uid=$(id -u 2>/dev/null || echo 0)
 # documented M= contract.
 safe_tmp_base() {
 	b=${TMPDIR:-/tmp}
-	mkdir -p -- "$b"
+	# The base is created with an explicit 0700 for the same reason the mirror
+	# levels get one: a default mkdir under umask 0002 yields 0775, and the
+	# ancestor walk below would then refuse the base this invocation just
+	# created -- a fresh TMPDIR would be silently discarded in favour of
+	# /tmp. An existing directory keeps its mode and is judged as it is.
+	mkdir -p -m 0700 -- "$b"
 	resolved=$(realpath "$b" 2>/dev/null) || resolved=$b
 	case $resolved in
 	*[[:space:]]*|*:*|*%*) b=/tmp ;;
@@ -137,8 +142,12 @@ mirror)
 	# not the caller's cwd: a relative src would create links like
 	# Kbuild -> my repo/kernel-open/Kbuild that dangle inside the mirror.
 	# Anchor src so every link target is absolute; the mirror name below is
-	# derived from the anchored path, so it stays stable across runs.
+	# derived from the anchored path, so it stays stable across runs. The
+	# trailing slash comes off first: abs_path passes an absolute value
+	# through unchanged, and "dir/" would cksum to a SECOND mirror of the
+	# same directory, splitting kbuild's .cmd state across both.
 	src=$(abs_path "$src")
+	if [ "$src" != / ]; then src=${src%/}; fi
 
 	base=$(safe_tmp_base)
 

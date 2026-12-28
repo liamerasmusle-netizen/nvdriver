@@ -1416,6 +1416,48 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage", result.stderr)
 
+    def test_a_fresh_tmpdir_is_created_private_and_used(self) -> None:
+        # safe_tmp_base creates a missing TMPDIR itself; a default mkdir
+        # under umask 0002 yields 0775 and the ancestor walk would then
+        # refuse the base this invocation just created, silently discarding
+        # the TMPDIR in favour of /tmp. The shim forces umask 0002 so the
+        # test is deterministic on any host.
+        shim_dir = self.tmp / "umask-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "sh"
+        shim.write_text('#!/bin/sh\numask 0002\nexec /bin/sh "$@"\n')
+        shim.chmod(0o755)
+        repo = self.make_repo(self.tmp, "fresh tmp repo")
+        fresh = self.tmp / "fresh-tmpdir"
+        self.assertFalse(fresh.exists())
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge",
+            tmpdir=str(fresh), path=str(shim_dir),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        self.assertTrue(str(mirror).startswith(str(fresh) + os.sep),
+                        f"mirror escaped the fresh TMPDIR: {mirror}")
+        self.assertEqual(oct(fresh.stat().st_mode & 0o777), "0o700")
+
+    def test_mirror_trailing_slash_matches_the_plain_path(self) -> None:
+        # abs_path passes an absolute value through unchanged, so "dir/"
+        # would cksum to a SECOND mirror of the same directory and split
+        # kbuild's .cmd state across both.
+        repo = self.make_repo(self.tmp, "slash repo")
+        plain = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        slashed = self.run_script(
+            "mirror", str(repo / "kernel-open") + "/", "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(slashed.returncode, 0, slashed.stderr)
+        mirror = Path(plain.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        self.assertEqual(slashed.stdout.strip(), plain.stdout.strip())
+
     def test_a_colon_or_percent_in_tmpdir_falls_back_to_tmp(self) -> None:
         # kbuild rejects ':' and '%' in M= as well as whitespace, and the
         # mirror path is built from the resolved TMPDIR base: a base holding
