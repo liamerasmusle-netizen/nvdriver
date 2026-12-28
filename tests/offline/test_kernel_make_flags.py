@@ -501,6 +501,17 @@ class KernelMakeFlagsTests(unittest.TestCase):
             ["-m64", "test", "--workspace"],
         )
 
+        # A quoted argument stays one word: the command form evals the
+        # quoted value, the shell's own parse a direct $(CARGO) expansion
+        # used -- a bare unquoted split would hand the tool '"quoted' and
+        # 'dir"' as two arguments (the REA_PYTHON warning-filter case).
+        done = run('./recorder -C "quoted dir"')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            recorded.read_text().splitlines()[:3],
+            ["-C", "quoted dir", "test"],
+        )
+
     def test_cargo_recipe_env_assignments_land_on_the_dispatched_tool(self):
         # The pmu recipe places an environment assignment between the
         # dispatch and "$@": make's variable must reach the tool's

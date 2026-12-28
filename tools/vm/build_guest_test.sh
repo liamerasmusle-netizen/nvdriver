@@ -256,5 +256,61 @@ copy_if_changed "$OUT/Makefile.tmp.$$" "$OUT/Makefile"
 rm -f "$OUT/Makefile.tmp.$$"
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
-make -C "$KERNEL_BUILD" -j"$KBUILD_JOBS" M="$OUT" modules
+
+# kbuild rejects an M= value containing whitespace (it counts words) and
+# '%' and ':' as well, so a checkout under a spaced directory cannot hand
+# its staged $OUT over directly. tools/kbuild_m.sh mirrors the kernel-open
+# tree itself, but this script copies its sources into $OUT, so only the
+# build directory must be space-free: stage the build into a private
+# directory under a validated temporary base (the same base rules
+# kbuild_m.sh applies -- resolved, space-free, no ':' or '%', owned and
+# not group/other-writable), build there, and copy the artifacts back.
+# The lock, the receipts and the hash temporaries are bookkeeping of the
+# real tree and stay beside the sources.
+VM_BUILD=$OUT
+vm_out_real=$(realpath "$OUT" 2>/dev/null) || vm_out_real=$OUT
+# Both forms decide, as kbuild_m.sh mirror does: kbuild counts words in the
+# M= string itself, and then re-derives the physical path with realpath --
+# a spaced $OUT fails the word count even when a target symlink would make
+# its resolution plain, and a plain $OUT whose resolution is spaced leaks
+# the spaces into the unquoted -C and the source prerequisites.
+vm_spaced=0
+case $OUT$vm_out_real in
+*[[:space:]]*|*:*|*%*) vm_spaced=1 ;;
+esac
+if [ "$vm_spaced" = 1 ]; then
+    vm_base=${TMPDIR:-/tmp}
+    vm_resolved=$(realpath "$vm_base" 2>/dev/null) || vm_resolved=$vm_base
+    case $vm_resolved in
+    *[[:space:]]*|*:*|*%*) vm_base=/tmp ;;
+    *) vm_base=$vm_resolved ;;
+    esac
+    vm_uid=$(id -u 2>/dev/null || echo 0)
+    vm_sum=$(printf '%s' "$vm_out_real" | cksum | tr -d ' ')
+    VM_BUILD="$vm_base/nvdriver-vm-module-$vm_uid-$vm_sum"
+    mkdir -m 0700 -- "$VM_BUILD" 2>/dev/null || :
+    if [ ! -d "$VM_BUILD" ] || [ -L "$VM_BUILD" ] \
+        || [ -z "$(find "$VM_BUILD" -maxdepth 0 -uid "$vm_uid" ! -perm -g+w ! -perm -o+w 2>/dev/null)" ]; then
+        echo "error: $VM_BUILD exists and is not a real directory owned by uid $vm_uid without group/other write" >&2
+        exit 1
+    fi
+    for entry in "$OUT"/* "$OUT"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=${entry##*/}
+        case $name in
+        .build.lock|.hash.*|*.receipt*|*.tmp.*) continue ;;
+        esac
+        copy_if_changed "$entry" "$VM_BUILD/$name"
+    done
+fi
+make -C "$KERNEL_BUILD" -j"$KBUILD_JOBS" M="$VM_BUILD" modules
+if [ "$VM_BUILD" != "$OUT" ]; then
+    # The consumers (build_initramfs.sh, run_guest.py, verify_rust_guest.py)
+    # read the module from the real tree beside the receipts.
+    for artifact in nv_rs_edu_test.ko Module.symvers modules.order; do
+        if [ -e "$VM_BUILD/$artifact" ]; then
+            copy_if_changed "$VM_BUILD/$artifact" "$OUT/$artifact"
+        fi
+    done
+fi
 KERNEL_OUTPUT="$KERNEL_BUILD" RUSTC="$RUSTC" python3 "$ROOT/tools/vm/verify_rust_guest.py" --build-flags="$RUSTFLAGS"

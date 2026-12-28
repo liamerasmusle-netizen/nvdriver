@@ -51,8 +51,11 @@ override RUST_GUEST_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KER
     -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096
 
 # Only the shell builder owns the shared output directory and its lock.
+# The prerequisite is escaped for make's filename context: a spaced checkout
+# puts a space in the sysroot-ready path, and a prerequisite splits on plain
+# whitespace (the recipe's own paths use the shell's quoting).
 .PHONY: flags
-flags: $(NV_RS_ARM_SYSROOT_READY)
+flags: $(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY))
 	@test /proc/self/fd/9 -ef "$(OUT)/.build.lock" || { echo "Run build_guest_test.sh to lock the output directory" >&2; exit 1; }
 	@printf '%s\n' $(call nv_rs_shell_quote,$(RUST_GUEST_FLAGS)) > "$(OUT)/rust-flags.txt"
 	@printf '%s\n' "$$RUSTC" > "$(OUT)/rust-compiler.txt"

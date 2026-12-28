@@ -21,14 +21,18 @@ def _write_noop_tool(path):
 
 
 class GuestModuleBuildTests(unittest.TestCase):
-    def _setup_checkout(self, scratch, with_src=False):
-        checkout = scratch / "checkout"
+    def _setup_checkout(self, scratch, with_src=False, name="checkout"):
+        checkout = scratch / name
         script = checkout / "tools/vm/build_guest_test.sh"
         script.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "tools/vm/build_guest_test.sh", script)
         shutil.copyfile(ROOT / "tools/vm/guest_rust.mk", script.with_name("guest_rust.mk"))
         (checkout / "utils.mk").write_text(
             "nv_rs_shell_quote = '$(1)'\n"
+            # The production utils.mk escapes its rule targets the same
+            # way; the fixture needs it when the checkout itself is spaced.
+            "nv_rs_make_space := $(empty) $(empty)\n"
+            "nv_rs_make_escape = $(subst $(nv_rs_make_space),\\$(nv_rs_make_space),$(1))\n"
             "ifneq ($(NV_RS_ARCH):$(RUST_KERNEL_TARGET),x86_64:x86_64-unknown-none)\n"
             "$(error unsupported guest architecture)\n"
             "endif\n"
@@ -37,8 +41,8 @@ class GuestModuleBuildTests(unittest.TestCase):
             "$(error guest inherited a production override)\n"
             "endif\n"
             "NV_RS_ARM_SYSROOT_READY := $(OUT)/fixture.ready\n"
-            "$(NV_RS_ARM_SYSROOT_READY):\n"
-            "\t@printf ready > $@\n"
+            "$(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY)):\n"
+            "\t@printf ready > \"$(NV_RS_ARM_SYSROOT_READY)\"\n"
             "RUST_KERNEL_FLAGS := --cfg=guest_fixture\n"
             "export RUSTC_BOOTSTRAP := 1\n",
             encoding="utf-8",
@@ -84,6 +88,69 @@ class GuestModuleBuildTests(unittest.TestCase):
             encoding="utf-8",
         )
         return checkout, script, kernel, external_target
+
+    def test_spaced_checkout_builds_in_a_space_free_mirror(self):
+        # kbuild rejects an M= value with whitespace, so under a spaced
+        # checkout the script stages the build into a space-free directory
+        # and copies the artifacts back; the lock and the receipts stay in
+        # the real tree. The stub kernel build asserts the M= it receives
+        # is space-free and drops the artifacts a consumer reads back.
+        with tempfile.TemporaryDirectory() as work:
+            scratch = Path(work)
+            checkout, script, kernel, external_target = self._setup_checkout(
+                scratch, with_src=False, name="space repo"
+            )
+            out = external_target / "vm-module"
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            for name in ("gcc", "ld", "objcopy", "python3"):
+                _write_noop_tool(bin_dir / name)
+            make = bin_dir / "make"
+            make.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = --no-print-directory ]; then\n'
+                f'  exec "{shutil.which("make")}" "$@"\n'
+                'fi\n'
+                '[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || '
+                '{ echo "unexpected kernel tree: $2" >&2; exit 98; }\n'
+                'm=\n'
+                'for a in "$@"; do case $a in M=*) m=${a#M=} ;; esac; done\n'
+                'printf "%s\\n" "$m" >> "$MAKE_LOG"\n'
+                'case $m in\n'
+                '*[[:space:]]*) { echo "spaced M=: $m" >&2; exit 99; } ;;\n'
+                'esac\n'
+                'printf "stub module\\n" > "$m/nv_rs_edu_test.ko"\n'
+                'printf "stub symvers\\n" > "$m/Module.symvers"\n',
+                encoding="utf-8",
+            )
+            make.chmod(0o755)
+            _write_noop_tool(bin_dir / "rustc")
+            make_log = scratch / "kbuild-m.txt"
+            make_log.write_text("")
+            env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                       NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
+                       MAKE_LOG=str(make_log),
+                       PATH=f"{bin_dir}:{os.environ['PATH']}")
+            for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC",
+                         "NV_RS_KBUILD_JOBS"):
+                env.pop(name, None)
+            env["KERNEL_OUTPUT"] = str(kernel)
+            result = subprocess.run(["sh", str(script)], check=False, env=env,
+                                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            m_paths = make_log.read_text().splitlines()
+            self.assertEqual(len(m_paths), 1, make_log.read_text())
+            mirror = Path(m_paths[0])
+            self.addCleanup(shutil.rmtree, mirror, ignore_errors=True)
+            self.assertNotIn(" ", str(mirror))
+            # The staged build saw the sources it compiles from ...
+            self.assertTrue((mirror / "Makefile").is_file())
+            self.assertTrue((mirror / "edu_adapter_test.c").is_file())
+            # ... and the artifacts landed back in the real tree beside the
+            # lock, which never left it.
+            self.assertEqual((out / "nv_rs_edu_test.ko").read_text(), "stub module\n")
+            self.assertEqual((out / "Module.symvers").read_text(), "stub symvers\n")
+            self.assertTrue((out / ".build.lock").is_file())
 
     def test_external_target_uses_guest_kernel_header_probes(self):
         with tempfile.TemporaryDirectory() as work:
