@@ -297,26 +297,36 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertEqual(args[0], "-m64")
         self.assertIn("-std=c11", args)
 
-    def test_audit_receives_a_spaced_kernel_output_path(self):
-        # The modules recipe hands the module audit its KERNEL_OUTPUT: make's
-        # $(realpath) word-splits a spaced path before any quoting sees it,
-        # and the checker would read no config and silently skip its
-        # configuration-dependent checks. The recipe must resolve the path
-        # in the shell, quoted as one word, so the audit sees the directory.
+    def audit_recipe(self):
+        """The modules recipe's audit invocation, extracted from the
+        production Makefile so the tests drive the real text: the path is
+        resolved in the shell -- make's $(realpath) word-splits a spaced
+        path -- and exported before the cd to ROOT."""
         lines = (ROOT / "Makefile").read_text().splitlines()
         hits = [i for i, line in enumerate(lines) if "tools/check_kernel_module.py" in line]
         self.assertEqual(len(hits), 1, "expected exactly one checker invocation")
-        block = lines[hits[0] - 2 : hits[0] + 1]
-        self.assertTrue(block[0].startswith('\tcd "$(ROOT)"'), block[0])
-        recipe = "\n".join(block)
+        block = lines[hits[0] - 3 : hits[0] + 1]
+        self.assertTrue(block[0].startswith("\tKERNEL_OUTPUT=$$(cd --"), block[0])
+        return "\n".join(block)
 
-        checker = self.root / "tools" / "check_kernel_module.py"
+    def write_audit_checker(self, directory):
+        """A stand-in checker that prints the KERNEL_OUTPUT it received
+        from its environment and fails when it received nothing -- the
+        silent fallback shape of the real one."""
+        checker = directory / "tools" / "check_kernel_module.py"
         checker.write_text(
             "import os, sys\n"
             "received = os.environ.get('KERNEL_OUTPUT', '')\n"
             "print(received)\n"
             "sys.exit(0 if received else 1)\n"
         )
+
+    def test_audit_receives_a_spaced_kernel_output_path(self):
+        # The recipe must resolve the path in the shell, quoted as one
+        # word, so a spaced KERNEL_OUTPUT reaches the checker as one
+        # directory instead of being word-split into a missing config.
+        recipe = self.audit_recipe()
+        self.write_audit_checker(self.root)
         kernel_out = self.root / "kernel output"
         kernel_out.mkdir()
         makefile = self.root / "audit.mk"
@@ -329,6 +339,61 @@ class KernelMakeFlagsTests(unittest.TestCase):
             ["make", "-s", "-f", str(makefile), "audit", f"KERNEL_OUTPUT={kernel_out}"],
             env=self.env, capture_output=True, text=True, check=False,
             timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), str(kernel_out.resolve()))
+
+    def test_audit_exports_a_derived_kernel_output(self):
+        # KERNEL_OUTPUT derived from KDIR is a make variable, not an
+        # environment one: without the export the checker never receives
+        # it and silently falls back to the running kernel's config. The
+        # fixture derives the path inside the makefile and drops it from
+        # the environment -- a command-line override is exported by make
+        # itself and would mask the gap.
+        recipe = self.audit_recipe()
+        self.write_audit_checker(self.root)
+        kernel_out = self.root / "kernel output"
+        kernel_out.mkdir()
+        makefile = self.root / "audit-derived.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"ROOT := {self.root}\n"
+            f"KERNEL_OUTPUT := {kernel_out}\n"
+            f"audit:\n{recipe}\n"
+        )
+        env = dict(self.env)
+        env.pop("KERNEL_OUTPUT", None)
+
+        done = subprocess.run(
+            ["make", "-s", "-f", str(makefile), "audit"],
+            env=env, capture_output=True, text=True, check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), str(kernel_out.resolve()))
+
+    def test_audit_resolves_a_relative_kernel_output_from_make_cwd(self):
+        # A relative KERNEL_OUTPUT names a directory under the directory
+        # make runs in -- the same basis the kernel build's -C flag
+        # resolves it from -- not under ROOT. The recipe must resolve the
+        # path before cd-ing to ROOT.
+        recipe = self.audit_recipe()
+        work = self.root / "work"
+        repo = work / "repo"
+        (repo / "tools").mkdir(parents=True)
+        self.write_audit_checker(repo)
+        kernel_out = work / "kernel output"
+        kernel_out.mkdir()
+        makefile = work / "audit.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"ROOT := {repo}\naudit:\n{recipe}\n"
+        )
+
+        done = subprocess.run(
+            ["make", "-s", "-f", str(makefile), "audit", "KERNEL_OUTPUT=kernel output"],
+            env=self.env, capture_output=True, text=True, check=False,
+            cwd=str(work), timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), str(kernel_out.resolve()))

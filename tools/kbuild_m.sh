@@ -333,10 +333,14 @@ sync)
 	# after it (a directory swapped between the two checks must not become
 	# the publication path).
 	#
-	# A signal that lands mid-copy would strand the staging directory in
-	# the real tree -- neither a later sync nor unsync removes a leftover
-	# staged name -- so the trap removes it and fails the batch. SIGKILL
-	# cannot be trapped; such a leftover is inert and carries no ownership.
+	# A signal defers to the artifact boundary instead of ending the batch
+	# where it lands: one between the rename and the manifest append would
+	# leave the published file unrecorded -- a collision the next sync
+	# refuses and unsync cannot remove -- so the trap raises a flag and the
+	# batch fails once the current file is fully published and recorded.
+	# The EXIT trap still removes the staging directory a mid-copy signal
+	# would strand in the real tree. SIGKILL cannot be trapped; it can
+	# still land in that window, and only manual removal recovers the file.
 	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_REAL_DIR="$real_dir" NV_RS_SYNC_MANIFEST="$manifest" \
 		find . -type f ! -name "$manifest" \
 		-exec sh -c 'inside_real() {
@@ -351,7 +355,8 @@ sync)
 				exit 1
 			fi
 			trap "rm -rf -- \"\$stage\" 2>/dev/null" EXIT
-			trap "exit 1" HUP INT TERM
+			interrupted=
+			trap "interrupted=1" HUP INT TERM
 			rc=0; for f do
 			rel=${f#./}
 			out=$(cksum <"$f" 2>/dev/null) || out=
@@ -381,6 +386,9 @@ sync)
 			else
 				rm -f -- "$stage/${rel##*/}"
 				rc=1
+			fi
+			if [ -n "$interrupted" ]; then
+				exit 1
 			fi
 			done
 			trap - HUP INT TERM
@@ -535,9 +543,11 @@ unsync)
 		# name: a guessable "<persist>.tmp.<pid>" beside a group-writable
 		# checkout root could be planted as a symlink and the write below
 		# would follow it into a target outside the tree. The staged file
-		# keeps mktemp's 0600; only the builder reads the ledger.
-		persist_tmp=$(mktemp "$persist.XXXXXX" 2>/dev/null)
-		if [ -n "$persist_tmp" ] && printf '%s' "$new_keep" >"$persist_tmp" && mv -Tf -- "$persist_tmp" "$persist"; then
+		# keeps mktemp's 0600; only the builder reads the ledger. The
+		# assignment sits inside the condition: under set -e a bare
+		# failing one would end the script before the branch below
+		# removes $keep_dir, leaking the private directory.
+		if persist_tmp=$(mktemp "$persist.XXXXXX" 2>/dev/null) && [ -n "$persist_tmp" ] && printf '%s' "$new_keep" >"$persist_tmp" && mv -Tf -- "$persist_tmp" "$persist"; then
 			:
 		else
 			rm -f -- "$persist_tmp"

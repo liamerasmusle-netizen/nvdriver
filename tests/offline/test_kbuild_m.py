@@ -1123,6 +1123,80 @@ class KbuildMTests(unittest.TestCase):
         self.assertTrue((outside / "deep").is_dir())
         self.assertFalse((real / ".kbuild-sync-manifest").exists())
 
+    def test_sync_records_an_artifact_when_a_signal_interrupts_publication(self):
+        # A signal landing between the rename and the manifest append used
+        # to end the batch where it landed: the published file was left
+        # unrecorded -- a collision the next sync refuses and unsync
+        # cannot remove through the manifest. The trap now defers to the
+        # artifact boundary, so the interrupted run still records the file
+        # it published and fails the batch.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("artifact\n")
+
+        shim_dir = self.tmp / "mv-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "mv"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'kill -TERM "$PPID"\n'
+            f'exec "{shutil.which("mv")}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        synced = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "artifact\n"
+        )
+        recorded = (real / ".kbuild-sync-manifest").read_text()
+        self.assertIn("uvm_bridge/Module.symvers", recorded)
+
+    def test_unsync_removes_the_keep_directory_when_the_ledger_staging_fails(self):
+        # Under set -e the bare persist_tmp=$(mktemp ...) assignment ended
+        # the script when mktemp failed, before the failure branch could
+        # remove the private keep directory: a 0700 directory leaked under
+        # TMPDIR on every allocation failure. The assignment now sits
+        # inside the condition, so the branch runs and cleans up.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("mirror artifact\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        # A replacement gives the run a keep verdict to persist.
+        (real / "uvm_bridge" / "Module.symvers").write_text("user replacement\n")
+
+        shim_dir = self.tmp / "mktemp-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "mktemp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "-d" ]; then\n'
+            f'    exec "{shutil.which("mktemp")}" "$@"\n'
+            "fi\n"
+            "exit 1\n"
+        )
+        shim.chmod(0o755)
+
+        unsynced = self.run_script("unsync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(unsynced.returncode, 0)
+        self.assertIn("failed to publish", unsynced.stderr)
+        self.assertTrue((real / ".kbuild-sync-manifest").exists())
+        self.assertEqual(
+            list(self.tmpdir.glob("kbuild-unsync-keep.*")), [],
+            "the failed run leaked its keep directory",
+        )
+
     def test_usage_error_exits_2(self) -> None:
         result = self.run_script()
         self.assertEqual(result.returncode, 2)

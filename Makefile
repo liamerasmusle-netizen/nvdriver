@@ -44,14 +44,17 @@ modules:
 	$(MAKE) -C "$(ROOT)/src/nvidia" all
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
-	# The audit reads its config through KERNEL_OUTPUT, so the path must
-	# reach it as one word: make's $(realpath) word-splits a spaced path
-	# before any quoting sees it, and the checker would treat the missing
-	# config as empty and silently skip its configuration-dependent
-	# checks. Quote first, then resolve in the shell (the same order
-	# modules_install below uses), and let a failed cd stop the recipe.
-	cd "$(ROOT)" && \
-		KERNEL_OUTPUT=$$(cd -- $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P) && \
+	# The audit reads its config through KERNEL_OUTPUT: resolve it as one
+	# word from make's working directory -- the directory the kernel build
+	# above resolves a relative path from -- quote before resolving because
+	# make's own $(realpath) would word-split a spaced path, and export
+	# before cd-ing to ROOT because KERNEL_OUTPUT derived from KDIR is a
+	# make variable, not an environment one, and the checker reads the
+	# environment (silently falling back to the running kernel's config
+	# when the variable never arrives). A failed cd stops the recipe.
+	KERNEL_OUTPUT=$$(cd -- $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P) && \
+		export KERNEL_OUTPUT && \
+		cd "$(ROOT)" && \
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(nv_rs_require_kbuild_m)
