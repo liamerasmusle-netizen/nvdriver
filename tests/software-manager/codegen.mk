@@ -6,7 +6,11 @@
 # fragment against the cwd and splice them with a plain space. An absolute
 # path is used as given; a relative -f resolves against the working
 # directory.
-ROOT := $(patsubst %/tests/software-manager/codegen.mk,%,$(MAKEFILE_LIST))
+# An exported MAKEFILES puts its files at the head of MAKEFILE_LIST and the
+# patsubst would keep their words in ROOT; filter-out drops those entries
+# (exact word matches), and a caller that cannot rely on that (a MAKEFILES
+# path with spaces) passes the root as NV_RS_CODEGEN_ROOT.
+ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(patsubst %/tests/software-manager/codegen.mk,%,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST))))
 ifeq ($(filter /%,$(ROOT)),)
 ROOT := $(abspath $(ROOT))
 endif

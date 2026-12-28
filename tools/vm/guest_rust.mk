@@ -2,7 +2,14 @@
 # make splits MAKEFILE_LIST into words on plain spaces, so dir/lastword shred a
 # -f path that contains spaces (build_guest_test.sh passes this file's absolute
 # path); patsubst matches within each word and reassembles the remainder.
-override ROOT := $(patsubst %/tools/vm/guest_rust.mk,%,$(MAKEFILE_LIST))
+# The caller that knows the repository root (build_guest_test.sh) passes
+# it as NV_RS_GUEST_ROOT: an exported MAKEFILES puts its files at the head
+# of MAKEFILE_LIST, and the patsubst fallback below would keep their words
+# in ROOT. filter-out drops the MAKEFILES entries (exact word matches) so
+# the fallback stays right for a direct -f invocation too; a MAKEFILES path
+# containing spaces splits into words that no longer match exactly -- there
+# the explicit root is the answer.
+override ROOT := $(if $(NV_RS_GUEST_ROOT),$(NV_RS_GUEST_ROOT),$(patsubst %/tools/vm/guest_rust.mk,%,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST))))
 # Space escaping for make's filename contexts (the include directive below):
 # the same definition as in the top-level Makefile, repeated here because this
 # file's own include line needs it before utils.mk loads (as in src/nvidia/Makefile).

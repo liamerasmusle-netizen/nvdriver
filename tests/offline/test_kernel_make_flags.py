@@ -207,9 +207,14 @@ class KernelMakeFlagsTests(unittest.TestCase):
                     script = base / path
                     script.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(ROOT / path, script)
+                    # An exported MAKEFILES must not leak its entries into
+                    # codegen.mk's ROOT derivation.
+                    shared = self.root / "shared.mk"
+                    shared.write_text("")
                     result = subprocess.run(
                         [*command, str(script)], cwd=self.root,
-                        env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra),
+                        env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra,
+                                 MAKEFILES=str(shared)),
                         capture_output=True, text=True,
                         check=False, timeout=SUBPROCESS_TIMEOUT,
                     )

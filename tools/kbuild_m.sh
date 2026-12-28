@@ -406,7 +406,14 @@ sync)
 			fi
 			trap "rm -rf -- \"\$stage\" 2>/dev/null" EXIT
 			interrupted=
-			trap "interrupted=1" HUP INT TERM
+			# XFSZ joins the deferrable signals: a manifest append that
+			# crosses RLIMIT_FSIZE would otherwise kill the batch shell
+			# (default action) before the failure branch can cut the
+			# fragment back; trapped, the write surfaces as a printf
+			# error and the record is rolled back like any other failed
+			# append. A shell whose trap rejects XFSZ degrades to the
+			# old behavior.
+			trap "interrupted=1" HUP INT TERM XFSZ
 			rc=0; for f do
 			rel=${f#./}
 			# The digest recorded in the manifest is the identity of
@@ -463,12 +470,25 @@ sync)
 				fi
 			fi
 			if cp -p -- "$f" "$stage/${rel##*/}" && mv -Tf -- "$stage/${rel##*/}" "$NV_RS_SYNC_REAL/$rel"; then
+				# The size before this append: a write that fails partway
+				# (a full filesystem, RLIMIT_FSIZE) can leave part of the
+				# record in the file, and the NEXT append would land on
+				# the fragment, welding two records into one line no
+				# reader can parse. The fragment is cut back on failure.
+				# (A concurrent bridge append landing in the same window
+				# rides with it: a partial write means the filesystem is
+				# full or the writer is size-limited, and the one-checkout-
+				# pair ledger contract already assumes serialized goals.)
+				prev_size=$(wc -c <"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST" 2>/dev/null) || prev_size=
 				if printf "%s\t%s\n" "${out%%[!0-9]*}" "$rel" >>"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; then
 					:
 				else
 					# Published but unrecorded: the next sync would refuse
 					# the path as a collision and unsync would miss the
 					# file, so take the copy back and fail the batch.
+					if [ -n "$prev_size" ]; then
+						truncate -s "$prev_size" "$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST" 2>/dev/null || :
+					fi
 					rm -f -- "$NV_RS_SYNC_REAL/$rel"
 					echo "kbuild_m.sh: published $rel but could not record it; removed the copy again" >&2
 					rc=1
@@ -481,7 +501,7 @@ sync)
 				exit 1
 			fi
 			done
-			trap - HUP INT TERM
+			trap - HUP INT TERM XFSZ
 			exit $rc' _ {} +) || {
 		echo "kbuild_m.sh: failed to copy mirror artifacts into $real (the manifest records what landed; unsync removes it)" >&2
 		exit 1
@@ -585,7 +605,15 @@ unsync)
 		done <"$persist" >"$keep"
 	fi
 	if [ -f "$real/$manifest" ]; then
-		while IFS= read -r line; do
+		# sync appends a record per publication, so a path can hold several
+		# over its life; the LAST one is its current identity -- the same
+		# last-wins rule sync's overwrite guard applies. An obsolete
+		# earlier record must not decide ownership here: a file restored
+		# to an older artifact's content matches that record and would be
+		# deleted even though the latest record says it is a replacement.
+		# (The pipe keeps the loop's verdicts in the keep-list appends;
+		# nothing after the loop reads loop state.)
+		awk -F '\t' 'NF >= 2 { last[$NF] = $0 } END { for (p in last) print last[p] }' "$real/$manifest" 2>/dev/null | while IFS= read -r line; do
 			[ -n "$line" ] || continue
 			sum=${line%%	*}
 			f=${line#*	}
@@ -635,7 +663,7 @@ unsync)
 				[ "$d" = "$f" ] && d=.
 				rmdir "$real/$d" >/dev/null 2>&1 || :
 			fi
-		done <"$real/$manifest"
+		done
 	fi
 	# Persist this run's verdicts for later cleanups, dropping entries whose
 	# file is gone: a replacement the user deleted in the meantime no longer

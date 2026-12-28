@@ -194,6 +194,12 @@ class GuestModuleBuildTests(unittest.TestCase):
                            NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
                            MAKE_LOG=str(make_log), KERNEL_OUTPUT=str(kernel),
                            PATH=f"{bin_dir}:{os.environ['PATH']}", TMPDIR=str(tmpdir))
+                # An exported MAKEFILES must not leak its entries into
+                # guest_rust.mk's ROOT: the script passes NV_RS_GUEST_ROOT
+                # explicitly.
+                shared = scratch / "shared.mk"
+                shared.write_text("")
+                env["MAKEFILES"] = str(shared)
                 for name in ("SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC",
                              "NV_RS_KBUILD_JOBS"):
                     env.pop(name, None)

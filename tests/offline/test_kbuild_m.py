@@ -1458,6 +1458,87 @@ class KbuildMTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
         self.assertEqual(slashed.stdout.strip(), plain.stdout.strip())
 
+    def test_unsync_uses_the_latest_manifest_record(self) -> None:
+        # sync appends one record per publication; the LAST is a path's
+        # current identity (the same last-wins rule sync's overwrite guard
+        # applies). A file restored to an OLDER artifact's content matches
+        # the obsolete record too -- unsync must not delete it on that
+        # strength while the latest record calls it a replacement.
+        repo = self.make_repo(self.tmp, "latest repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        real = repo / "kernel-open"
+        artifact = mirror / "uvm_bridge" / "Module.symvers"
+        published = real / "uvm_bridge" / "Module.symvers"
+
+        artifact.write_text("build-v1\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        artifact.write_text("build-v2\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(published.read_text(), "build-v2\n")
+        # Two records for the path now.
+        self.assertEqual(len((real / ".kbuild-sync-manifest").read_text().splitlines()), 2)
+
+        # The user restores the v1 content: a replacement by the latest
+        # record's standard, spared by the sweep as well.
+        published.write_text("build-v1\n")
+        done = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(published.is_file(), "the obsolete record deleted a replacement")
+        self.assertEqual(published.read_text(), "build-v1\n")
+
+    def test_a_failed_manifest_append_leaves_no_fragment(self) -> None:
+        # A write crossing RLIMIT_FSIZE would kill the batch shell (XFSZ)
+        # or fail mid-record, leaving an unterminated line the NEXT append
+        # welds onto. The batch traps XFSZ and cuts the file back to its
+        # pre-append size, so the retry starts from a clean ledger.
+        shim_dir = self.tmp / "fsize-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "sh"
+        shim.write_text('#!/bin/sh\nulimit -f 1\nexec /bin/sh "$@"\n')
+        shim.chmod(0o755)
+        repo = self.make_repo(self.tmp, "fsize repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        real = repo / "kernel-open"
+        manifest = real / ".kbuild-sync-manifest"
+        # Pre-fill the manifest to 480 bytes with one complete record, so
+        # the ~475-byte record of the long-named artifact crosses the
+        # 512-byte limit partway through.
+        manifest.write_text("9999\t" + "q" * 474 + "\n")
+        # Split across directories: no single component may exceed NAME_MAX.
+        long_rel = "uvm_bridge/" + "/".join(["n" * 140] * 3) + "/nnnn.o"
+        (mirror / long_rel).parent.mkdir(parents=True)
+        (mirror / long_rel).write_text("art\n")
+
+        limited = self.run_script(
+            "sync", str(mirror), str(real), path=str(shim_dir)
+        )
+        self.assertNotEqual(limited.returncode, 0, limited.stdout)
+        self.assertEqual(manifest.stat().st_size, 480,
+                         "a fragment survived the failed append")
+        self.assertFalse((real / long_rel).exists())
+
+        # Without the limit the retry publishes and records exactly once.
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        records = manifest.read_text().splitlines()
+        self.assertEqual(sum(1 for r in records if r.endswith("\t" + long_rel)), 1)
+        self.assertTrue((real / long_rel).is_file())
+        done = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((real / long_rel).exists())
+
     def test_a_colon_or_percent_in_tmpdir_falls_back_to_tmp(self) -> None:
         # kbuild rejects ':' and '%' in M= as well as whitespace, and the
         # mirror path is built from the resolved TMPDIR base: a base holding
