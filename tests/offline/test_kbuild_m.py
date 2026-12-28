@@ -1539,6 +1539,43 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse((real / long_rel).exists())
 
+    def test_unsync_fails_when_the_manifest_reduction_fails(self) -> None:
+        # The last-record reduction feeds the manifest loop; a pipeline
+        # would hide an awk failure -- an unreadable manifest would feed
+        # the loop nothing, the run would proceed with an empty keep list
+        # and the sweep would delete the very replacement the loop spares.
+        # The reduction's status is checked, and the cleanup state stays.
+        repo = self.make_repo(self.tmp, "reduce repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        real = repo / "kernel-open"
+        artifact = mirror / "uvm_bridge" / "Module.symvers"
+        published = real / "uvm_bridge" / "Module.symvers"
+
+        artifact.write_text("build-v1\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        published.write_text("user-content\n")
+
+        shim_dir = self.tmp / "awk-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "awk"
+        shim.write_text("#!/bin/sh\nexit 2\n")
+        shim.chmod(0o755)
+        failed = self.run_script(
+            "unsync", str(mirror), str(real), path=str(shim_dir)
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("could not reduce", failed.stderr)
+        self.assertTrue((real / ".kbuild-sync-manifest").is_file(),
+                        "the manifest went with the failed reduction")
+        self.assertEqual(published.read_text(), "user-content\n",
+                         "the sweep deleted the replacement the loop should spare")
+
     def test_a_colon_or_percent_in_tmpdir_falls_back_to_tmp(self) -> None:
         # kbuild rejects ':' and '%' in M= as well as whitespace, and the
         # mirror path is built from the resolved TMPDIR base: a base holding

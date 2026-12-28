@@ -324,8 +324,13 @@ if [ "$vm_spaced" = 1 ]; then
     for entry in "$OUT"/* "$OUT"/.[!.]*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         name=${entry##*/}
+        # build-product is the receipt directory the flag generation wrote
+        # (RUST_RECEIPT_DIR in guest_rust.mk): bookkeeping of the real
+        # tree, not a build input -- and copy_if_changed's plain cp does
+        # not recurse, so staging it would stop the script under set -e
+        # before kbuild runs.
         case $name in
-        .build.lock|.hash.*|*.receipt*|*.tmp.*) continue ;;
+        .build.lock|.hash.*|*.receipt*|*.tmp.*|build-product) continue ;;
         esac
         copy_if_changed "$entry" "$VM_BUILD/$name"
     done

@@ -611,9 +611,20 @@ unsync)
 		# earlier record must not decide ownership here: a file restored
 		# to an older artifact's content matches that record and would be
 		# deleted even though the latest record says it is a replacement.
-		# (The pipe keeps the loop's verdicts in the keep-list appends;
-		# nothing after the loop reads loop state.)
-		awk -F '\t' 'NF >= 2 { last[$NF] = $0 } END { for (p in last) print last[p] }' "$real/$manifest" 2>/dev/null | while IFS= read -r line; do
+		#
+		# The reduction lands in a file of the private keep directory and
+		# its status is checked: a pipeline would hide an awk failure --
+		# an unreadable manifest would feed the loop nothing, the run
+		# would proceed with an empty keep list and the sweep below
+		# would delete the very replacements this loop spares. On failure
+		# the manifest and its verdicts stay for a retry.
+		last_records="$keep_dir/last-records"
+		awk -F '\t' 'NF >= 2 { last[$NF] = $0 } END { for (p in last) print last[p] }' "$real/$manifest" >"$last_records" 2>/dev/null || {
+			rm -rf -- "$keep_dir"
+			echo "kbuild_m.sh: could not reduce $real/$manifest to its last records; leaving the cleanup in place for a retry" >&2
+			exit 1
+		}
+		while IFS= read -r line; do
 			[ -n "$line" ] || continue
 			sum=${line%%	*}
 			f=${line#*	}
@@ -663,7 +674,7 @@ unsync)
 				[ "$d" = "$f" ] && d=.
 				rmdir "$real/$d" >/dev/null 2>&1 || :
 			fi
-		done
+		done <"$last_records"
 	fi
 	# Persist this run's verdicts for later cleanups, dropping entries whose
 	# file is gone: a replacement the user deleted in the meantime no longer

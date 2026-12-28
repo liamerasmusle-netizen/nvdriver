@@ -101,6 +101,12 @@ class GuestModuleBuildTests(unittest.TestCase):
                 scratch, with_src=False, name="space repo"
             )
             out = external_target / "vm-module"
+            # The flag generation leaves its receipt directory in $OUT
+            # (RUST_RECEIPT_DIR); the staging copy must skip it -- the
+            # non-recursive cp would stop the script under set -e before
+            # kbuild runs.
+            (out / "build-product").mkdir(parents=True)
+            (out / "build-product" / "config.json").write_text("{}\n")
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
             for name in ("gcc", "ld", "objcopy", "python3"):
@@ -188,21 +194,25 @@ class GuestModuleBuildTests(unittest.TestCase):
             make_log = scratch / "staging-m.txt"
             make_log.write_text("")
 
-            def run(tmpdir):
-                make_log.write_text("")
+            # An exported MAKEFILES must not leak its entries into
+            # guest_rust.mk's ROOT: the script passes NV_RS_GUEST_ROOT
+            # explicitly.
+            shared = scratch / "shared.mk"
+            shared.write_text("")
+
+            def make_env(tmpdir):
                 env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
                            NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
                            MAKE_LOG=str(make_log), KERNEL_OUTPUT=str(kernel),
-                           PATH=f"{bin_dir}:{os.environ['PATH']}", TMPDIR=str(tmpdir))
-                # An exported MAKEFILES must not leak its entries into
-                # guest_rust.mk's ROOT: the script passes NV_RS_GUEST_ROOT
-                # explicitly.
-                shared = scratch / "shared.mk"
-                shared.write_text("")
-                env["MAKEFILES"] = str(shared)
+                           PATH=f"{bin_dir}:{os.environ['PATH']}",
+                           TMPDIR=str(tmpdir), MAKEFILES=str(shared))
                 for name in ("SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC",
                              "NV_RS_KBUILD_JOBS"):
                     env.pop(name, None)
+                return env
+
+            def run(tmpdir):
+                make_log.write_text("")
                 # A fixed umask: mkdir -p creates the missing PARENT levels
                 # with the umask mode, and under 0002 a 0775 intermediate
                 # is group-writable, which the ancestor walk (correctly,
@@ -210,7 +220,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 # fresh-base assertion about the base being USED.
                 result = subprocess.run(
                     ["sh", "-c", 'umask 0022; exec sh "$1"', "sh", str(script)],
-                    check=False, env=env,
+                    check=False, env=make_env(tmpdir),
                     capture_output=True, text=True,
                     timeout=SUBPROCESS_TIMEOUT,
                 )
@@ -243,6 +253,19 @@ class GuestModuleBuildTests(unittest.TestCase):
             result, _ = run(unsafe)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not owned by uid", result.stderr)
+
+            # A bare relative -f (the documented style, from the checkout
+            # root) resolves through the fallback as well: the lock is held
+            # on fd 9 and MAKEFILES must not leak into ROOT.
+            result = subprocess.run(
+                ["sh", "-c",
+                 'exec 9>>"target/vm-module/.build.lock"; flock 9; '
+                 'exec make --no-print-directory -f tools/vm/guest_rust.mk flags'],
+                cwd=checkout, env=make_env(unsafe),
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((external_target / "vm-module" / "rust-flags.txt").is_file())
 
     def test_external_target_uses_guest_kernel_header_probes(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as work:

@@ -9,8 +9,12 @@
 # An exported MAKEFILES puts its files at the head of MAKEFILE_LIST and the
 # patsubst would keep their words in ROOT; filter-out drops those entries
 # (exact word matches), and a caller that cannot rely on that (a MAKEFILES
-# path with spaces) passes the root as NV_RS_CODEGEN_ROOT.
-ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(patsubst %/tests/software-manager/codegen.mk,%,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST))))
+# path with spaces) passes the root as NV_RS_CODEGEN_ROOT. The inner
+# patsubst handles the bare relative form -- the documented invocation is
+# 'make -f tests/software-manager/codegen.mk' from the repository root, a
+# filename with no preceding separator that the %/ pattern cannot match;
+# it becomes ".", which the guard below resolves against the cwd.
+ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(patsubst %/tests/software-manager/codegen.mk,%,$(patsubst tests/software-manager/codegen.mk,.,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST)))))
 ifeq ($(filter /%,$(ROOT)),)
 ROOT := $(abspath $(ROOT))
 endif

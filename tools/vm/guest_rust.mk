@@ -8,8 +8,11 @@
 # in ROOT. filter-out drops the MAKEFILES entries (exact word matches) so
 # the fallback stays right for a direct -f invocation too; a MAKEFILES path
 # containing spaces splits into words that no longer match exactly -- there
-# the explicit root is the answer.
-override ROOT := $(if $(NV_RS_GUEST_ROOT),$(NV_RS_GUEST_ROOT),$(patsubst %/tools/vm/guest_rust.mk,%,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST))))
+# the explicit root is the answer. The inner patsubst maps the bare relative
+# form ('make -f tools/vm/guest_rust.mk' from the repository root -- a
+# filename with no preceding separator the %/ pattern cannot match) onto
+# ".", so the include and the recipes resolve against the cwd.
+override ROOT := $(if $(NV_RS_GUEST_ROOT),$(NV_RS_GUEST_ROOT),$(patsubst %/tools/vm/guest_rust.mk,%,$(patsubst tools/vm/guest_rust.mk,.,$(filter-out $(MAKEFILES),$(MAKEFILE_LIST)))))
 # Space escaping for make's filename contexts (the include directive below):
 # the same definition as in the top-level Makefile, repeated here because this
 # file's own include line needs it before utils.mk loads (as in src/nvidia/Makefile).

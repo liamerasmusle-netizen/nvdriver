@@ -220,6 +220,20 @@ class KernelMakeFlagsTests(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("sysroot ready", result.stderr)
+                    if path == "tests/software-manager/codegen.mk":
+                        # The documented invocation form: a bare relative
+                        # -f from the repository root -- a filename with no
+                        # preceding separator, which the %/ pattern of the
+                        # ROOT derivation cannot match.
+                        result = subprocess.run(
+                            ["make", "-f", path], cwd=base,
+                            env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra,
+                                     MAKEFILES=str(shared)),
+                            capture_output=True, text=True,
+                            check=False, timeout=SUBPROCESS_TIMEOUT,
+                        )
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("sysroot ready", result.stderr)
 
     def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
         self.configure_arm64_scs()
