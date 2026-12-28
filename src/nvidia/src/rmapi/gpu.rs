@@ -3190,6 +3190,10 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
     pub vbios_volt_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
+    /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_policies:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3260,7 +3264,8 @@ pub struct GpuFacts {
     /// used for live pre-GSP board power telemetry.
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     /// VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`) decoded for `0x2080a610`.
-    pub vbios_pwr_devices: Option<&'static crate::rmapi::nvml_ctrl::VbiosPwrDevices>,
+    pub vbios_pwr_devices:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrDevices>>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     /// Encoder and decoder utilisation of the GV100 idle counters.
@@ -3270,6 +3275,8 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
     pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag`]; `None` on other chips too.
+    pub vbios_gm107_gpc_volt: Option<bool>,
     /// Whether stock 580.178.04 builds its VOLT 3.x rail, device and policy groups from this
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
@@ -3623,6 +3630,7 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
+            vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -3666,6 +3674,7 @@ impl GpuFacts {
                 830_000
             },
             vbios_volt_pwm: None,
+            vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
@@ -3969,6 +3978,24 @@ impl GpuFacts {
             8
         } else {
             1
+        }
+    }
+
+    /// Whether this is a GM107 (`0x110:7`).
+    pub fn is_gm107(&self) -> bool {
+        matches!(self.arch(), [0x110, 7, _])
+    }
+
+    /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
+    pub fn gpc_voltage_part(&self) -> crate::gpu::maxwell_clock::GpcVoltagePart {
+        use crate::gpu::maxwell_clock::GpcVoltagePart;
+        if !self.is_gm107() || self.vbios_gm107_gpc_volt == Some(false) {
+            GpcVoltagePart::Off
+        } else if self.vbios_gm107_gpc_volt == Some(true) {
+            self.vbios_volt_pwm
+                .map_or(GpcVoltagePart::Unknown, GpcVoltagePart::On)
+        } else {
+            GpcVoltagePart::Unknown
         }
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
@@ -17407,10 +17434,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let st = nvml::perf_pstates_status_with_clocks(gpu.vbios_clocks, params);
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
-            ctrl_ext4::CMD_PMGR_A610
-                if let Some(devs) = gpu.vbios_pwr_devices.filter(|d| d.is_valid()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(devs, params)
+            ctrl_ext4::CMD_PMGR_A610 if let Some(devs) = gpu.vbios_pwr_devices => {
+                let mut st = status::NOT_SUPPORTED;
+                devs.with_table(|d| {
+                    if let Some(d) = d.filter(|d| d.is_valid()) {
+                        st = crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(d, params);
+                    }
+                });
+                st
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
@@ -19689,6 +19720,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 None => crate::rmapi::nvml_ctrl::volt_devices_get_info(None, params),
             },
+            // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B209 => {
+                crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
+            }
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.
             ctrl_ext8::CMD_SUBBIN_0110 if gpu.has_virtual_heads() && params.len() == 1 => {
