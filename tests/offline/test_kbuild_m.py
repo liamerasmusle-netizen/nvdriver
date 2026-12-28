@@ -1197,6 +1197,213 @@ class KbuildMTests(unittest.TestCase):
             "the failed run leaked its keep directory",
         )
 
+    def test_scoped_sync_publishes_only_its_own_subdirectory(self) -> None:
+        # The bridge targets name their subdirectory: under make -j the two
+        # bridges' syncs run concurrently, and each must publish its own
+        # outputs only -- the merge-base property, where a bridge recipe
+        # copies its outputs and not the peer's.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("uvm artifact\n")
+        (mirror / "modeset_bridge" / "Module.symvers").write_text("modeset artifact\n")
+
+        synced = self.run_script("sync", str(mirror), str(real), "uvm_bridge")
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "uvm artifact\n"
+        )
+        self.assertFalse(
+            (real / "modeset_bridge" / "Module.symvers").exists(),
+            "the scoped sync published the peer bridge's outputs",
+        )
+        recorded = (real / ".kbuild-sync-manifest").read_text()
+        self.assertIn("uvm_bridge/Module.symvers", recorded)
+        self.assertNotIn("modeset_bridge/Module.symvers", recorded)
+
+        # A scope that names no directory in the mirror is a caller error,
+        # not a silent fall back to the whole mirror.
+        missing = self.run_script("sync", str(mirror), str(real), "no_such_bridge")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no directory", missing.stderr)
+
+    def test_scoped_sync_ignores_a_peer_file_published_midflight(self) -> None:
+        # make -j runs the two bridges' syncs concurrently: the peer's sync
+        # can publish a file into the mirror's tree before this sync's scan
+        # has recorded anything about it. The unscoped scan reads the
+        # published file as an unrecorded collision and fails the build;
+        # the scoped sync never scans the peer's subtree.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "modeset_bridge" / "Module.symvers").write_text("modeset artifact\n")
+        # The peer's artifact, which the peer's sync has already published
+        # into the real tree but not yet recorded: an unscoped scan of this
+        # mirror still sees the peer's source file and reads the published
+        # destination as an unrecorded collision.
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("peer artifact\n")
+        (real / "uvm_bridge" / "Module.symvers").write_text("peer publication\n")
+
+        synced = self.run_script("sync", str(mirror), str(real), "modeset_bridge")
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertEqual(
+            (real / "modeset_bridge" / "Module.symvers").read_text(),
+            "modeset artifact\n",
+        )
+        self.assertEqual(
+            (real / "uvm_bridge" / "Module.symvers").read_text(), "peer publication\n"
+        )
+        recorded = (real / ".kbuild-sync-manifest").read_text()
+        self.assertIn("modeset_bridge/Module.symvers", recorded)
+        self.assertNotIn("uvm_bridge/Module.symvers", recorded)
+
+    def test_sync_does_not_publish_an_artifact_it_could_not_checksum(self) -> None:
+        # The digest is the artifact's identity in the manifest. An
+        # unreadable artifact published under an empty digest would be
+        # classified as a user replacement by the next unsync, which
+        # would strand it and drop its manifest entry: the checksum is a
+        # publication prerequisite, and a failure fails the batch.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+
+        shim_dir = self.tmp / "cksum-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "cksum"
+        shim.write_text("#!/bin/sh\nexit 1\n")
+        shim.chmod(0o755)
+
+        synced = self.run_script("sync", str(mirror), str(real), path=str(shim_dir))
+        self.assertNotEqual(synced.returncode, 0)
+        self.assertIn("could not checksum", synced.stderr)
+        self.assertFalse((real / "uvm_bridge" / "Module.symvers").exists())
+        manifest = real / ".kbuild-sync-manifest"
+        recorded = manifest.read_text() if manifest.is_file() else ""
+        self.assertNotIn("Module.symvers", recorded)
+
+    def test_unsync_ledger_survives_a_moved_checkout(self) -> None:
+        # The keep ledger persists the verdicts a sweep must spare. Stored
+        # absolute, a checkout that moved between the run that wrote the
+        # ledger and the next one orphans the entries: the refreshed mirror
+        # links the replacement at its new path, no entry matches it, and
+        # the sweep deletes the very replacement the ledger exists to
+        # protect. Stored relative to the real tree, the load rebuilds
+        # every entry against wherever the checkout lives now.
+        repo = self.make_repo(self.tmp, "space repo")
+        real = repo / "kernel-open"
+        artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
+        first_mirror = self.run_script("mirror", str(real), "uvm_bridge")
+        self.assertEqual(first_mirror.returncode, 0, first_mirror.stderr)
+        mirror = Path(first_mirror.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko").write_text("build output\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+
+        artifact.write_text("user-authored replacement\n")
+        first = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        persist = real / ".kbuild-unsync-keep"
+        self.assertTrue(persist.is_file())
+        self.assertEqual(
+            persist.read_text().splitlines(), ["uvm_bridge/nvidia_rs_uvm_bridge.ko"],
+            "the ledger entry is not stored relative to the real tree",
+        )
+
+        # The checkout moves and the mirror is refreshed from the new
+        # location before the next cleanup.
+        moved = self.tmp / "space repo moved"
+        shutil.move(str(repo), str(moved))
+        moved_real = moved / "kernel-open"
+        rebuilt = self.run_script("mirror", str(moved_real), "uvm_bridge")
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+        mirror = Path(rebuilt.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        second = self.run_script("unsync", str(mirror), str(moved_real))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(
+            (moved_real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko").read_text(),
+            "user-authored replacement\n",
+            "the moved checkout's replacement was swept",
+        )
+
+    def test_unsync_sweep_spares_a_checkout_symlinks_target(self) -> None:
+        # A checkout can carry a symlink named like a build artifact that
+        # points at a source file inside the real tree (shared.o ->
+        # pci_driver.c). find -L follows the mirror's link into the real
+        # tree and the resolved target passes the containment check, so
+        # removing the target would delete the source. The match whose
+        # real-tree counterpart is itself a symlink is skipped.
+        repo = self.make_repo(self.tmp, "space repo")
+        nvidia = repo / "kernel-open" / "nvidia"
+        (nvidia / "shared.o").symlink_to(nvidia / "pci_driver.c")
+
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        self.assertTrue((mirror / "nvidia" / "shared.o").exists())
+
+        unsynced = self.run_script("unsync", str(mirror), str(repo / "kernel-open"))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertTrue(
+            (nvidia / "pci_driver.c").is_file(),
+            "the sweep deleted the symlink's target, a tracked source",
+        )
+        self.assertTrue((nvidia / "shared.o").is_symlink())
+
+    def test_unsync_fails_when_the_clean_sweep_does_not_complete(self) -> None:
+        # The sweep is best effort per file but the batch status is not:
+        # a failed removal leaves artifacts the user believes were cleaned,
+        # so the run must fail and say so. An rm shim that fails on the
+        # one sweep target exercises this as root too.
+        repo = self.make_repo(self.tmp, "space repo")
+        (repo / "kernel-open" / "nvidia_rs.ko").write_text("artifact\n")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        shim_dir = self.tmp / "rm-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "rm"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do\n'
+            "    case $a in\n"
+            "    *nvidia_rs.ko) exit 1 ;;\n"
+            "    esac\n"
+            "done\n"
+            f'exec "{shutil.which("rm")}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        unsynced = self.run_script(
+            "unsync", str(mirror), str(repo / "kernel-open"), path=str(shim_dir)
+        )
+        self.assertNotEqual(unsynced.returncode, 0)
+        self.assertIn("did not complete", unsynced.stderr)
+        self.assertTrue((repo / "kernel-open" / "nvidia_rs.ko").is_file())
+
     def test_usage_error_exits_2(self) -> None:
         result = self.run_script()
         self.assertEqual(result.returncode, 2)

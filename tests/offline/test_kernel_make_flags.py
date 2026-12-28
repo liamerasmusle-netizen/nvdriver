@@ -242,6 +242,16 @@ class KernelMakeFlagsTests(unittest.TestCase):
             if line.startswith("nv_rs_shell_quote")
         )
 
+    def tool_dispatch_definition(self):
+        """The production nv_rs_tool_dispatch line from the Makefile: the
+        recipe lines the fixtures extract $(call) it, and the fixture
+        makefiles do not include the production Makefile."""
+        return next(
+            line
+            for line in (ROOT / "Makefile").read_text().splitlines()
+            if line.startswith("nv_rs_tool_dispatch = ")
+        )
+
     def test_host_adapter_cc_takes_a_command_or_a_spaced_executable(self):
         # A CC override is either one executable path -- which may itself
         # contain spaces -- or a command with arguments (ccache gcc -m64).
@@ -251,6 +261,7 @@ class KernelMakeFlagsTests(unittest.TestCase):
         makefile = self.root / "cc.mk"
         makefile.write_text(
             f"{self.shell_quote_definition()}\n"
+            f"{self.tool_dispatch_definition()}\n"
             f"ROOT := {self.root}\ncc-test:\n{recipe}\n"
         )
         (self.root / "target").mkdir(exist_ok=True)
@@ -306,7 +317,7 @@ class KernelMakeFlagsTests(unittest.TestCase):
         hits = [i for i, line in enumerate(lines) if "tools/check_kernel_module.py" in line]
         self.assertEqual(len(hits), 1, "expected exactly one checker invocation")
         block = lines[hits[0] - 3 : hits[0] + 1]
-        self.assertTrue(block[0].startswith("\tKERNEL_OUTPUT=$$(cd --"), block[0])
+        self.assertTrue(block[0].startswith("\tKERNEL_OUTPUT=$$(CDPATH= cd --"), block[0])
         return "\n".join(block)
 
     def write_audit_checker(self, directory):
@@ -397,6 +408,129 @@ class KernelMakeFlagsTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), str(kernel_out.resolve()))
+
+    def test_audit_clears_cdpath_for_its_resolution_cd(self):
+        # An exported CDPATH entry can resolve a relative KERNEL_OUTPUT
+        # somewhere other than make's cwd, and a directory found through a
+        # CDPATH search is printed by cd to stdout -- ahead of the pwd -P
+        # the recipe captures. The command substitution would then hold two
+        # lines and the checker would receive garbage instead of one path.
+        # Clearing CDPATH for the resolution cd keeps it cwd-relative and
+        # silent, the same clearing tools/kbuild_m.sh abs_path applies.
+        recipe = self.audit_recipe()
+        work = self.root / "work"
+        repo = work / "repo"
+        (repo / "tools").mkdir(parents=True)
+        self.write_audit_checker(repo)
+        kernel_out = work / "kernel output"
+        kernel_out.mkdir()
+        makefile = work / "audit-cdpath.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"ROOT := {repo}\naudit:\n{recipe}\n"
+        )
+
+        done = subprocess.run(
+            ["make", "-s", "-f", str(makefile), "audit", "KERNEL_OUTPUT=kernel output"],
+            env=dict(self.env, CDPATH="."), capture_output=True, text=True,
+            check=False, cwd=str(work), timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), str(kernel_out.resolve()))
+
+    def write_cargo_recorder(self, path):
+        """A cargo stand-in that records its arguments and the environment
+        assignments the recipe placed on it, one line each."""
+        path.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@" > "$RECORDED_ARGS"\n'
+            'printf "oracle=%s\\n" "$NV_RS_PMU_SERVICE_ORACLE" >> "$RECORDED_ARGS"\n'
+        )
+        path.chmod(0o755)
+
+    def test_cargo_dispatch_takes_a_command_or_a_spaced_executable(self):
+        # The test target's recipe dispatches the CARGO override through
+        # nv_rs_tool_dispatch, the same two forms the CC override takes:
+        # one executable path -- which may contain spaces -- quoted as a
+        # whole, or a command with arguments (env CARGO_NET_OFFLINE=true
+        # cargo) split by the shell. Quoting the override as one word
+        # ("$(CARGO)") runs the command form only if the whole value
+        # names a program, and dies with status 127 otherwise.
+        recipe = next(
+            line
+            for line in (ROOT / "Makefile").read_text().splitlines()
+            if line == '\tcd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO)'
+                       ' && "$$@" test --workspace'
+        )
+        recorded = self.root / "recorded.txt"
+        self.env["RECORDED_ARGS"] = str(recorded)
+        spaced = self.root / "record cargo"
+        self.write_cargo_recorder(spaced)
+        recorder = self.root / "recorder"
+        self.write_cargo_recorder(recorder)
+        makefile = self.root / "cargo.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"{self.tool_dispatch_definition()}\n"
+            f"ROOT := {self.root}\ncargo-test:\n{recipe}\n"
+        )
+
+        def run(cargo):
+            recorded.unlink(missing_ok=True)
+            return subprocess.run(
+                ["make", "-s", "-f", str(makefile), "cargo-test", f"CARGO={cargo}"],
+                env=self.env, capture_output=True, text=True, check=False,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
+
+        # One executable path with a space in it: the dispatch quotes the
+        # whole value, so it reaches the shell as one command.
+        done = run(str(spaced))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(recorded.read_text().splitlines()[:2], ["test", "--workspace"])
+
+        # A command with arguments: the word is relative (the recipe cd's
+        # to ROOT first) so an absolute word would carry any space in the
+        # fixture's temporary directory into the ambiguous form. The
+        # override's arguments run ahead of the recipe's own.
+        done = run("./recorder -m64")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            recorded.read_text().splitlines()[:3],
+            ["-m64", "test", "--workspace"],
+        )
+
+    def test_cargo_recipe_env_assignments_land_on_the_dispatched_tool(self):
+        # The pmu recipe places an environment assignment between the
+        # dispatch and "$@": make's variable must reach the tool's
+        # environment on the command the dispatch loaded into "$@".
+        recipe = next(
+            line
+            for line in (ROOT / "Makefile").read_text().splitlines()
+            if "gpu::pmu_events::" in line and line.startswith("\tcd ")
+        )
+        recorded = self.root / "recorded.txt"
+        self.env["RECORDED_ARGS"] = str(recorded)
+        recorder = self.root / "recorder"
+        self.write_cargo_recorder(recorder)
+        makefile = self.root / "cargo-env.mk"
+        makefile.write_text(
+            f"{self.shell_quote_definition()}\n"
+            f"{self.tool_dispatch_definition()}\n"
+            f"ROOT := {self.root}\ncargo-env:\n{recipe}\n"
+        )
+
+        done = subprocess.run(
+            ["make", "-s", "-f", str(makefile), "cargo-env", "CARGO=./recorder -m64"],
+            env=self.env, capture_output=True, text=True, check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = recorded.read_text().splitlines()
+        self.assertEqual(lines[0], "-m64")
+        self.assertEqual(
+            lines[-1],
+            f"oracle={self.root}/target/gpu-stage/original-pmu-service.txt",
+        )
 
 
 if __name__ == "__main__":

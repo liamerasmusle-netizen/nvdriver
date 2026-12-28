@@ -32,6 +32,19 @@ NV_RS_KBUILD_M = $(shell sh "$(ROOT)/tools/kbuild_m.sh" mirror "$(ROOT)/kernel-o
 define nv_rs_require_kbuild_m
 @test -n "$(NV_RS_KBUILD_M)" || { echo "tools/kbuild_m.sh mirror produced no M= path (see the error above)" >&2; exit 2; }
 endef
+# A tool override (CARGO, REA_PYTHON, RUSTC, CC) is either one executable
+# path -- which may itself contain spaces or an apostrophe -- or a command
+# with arguments (ccache gcc -m64, env CARGO_NET_OFFLINE=true cargo).
+# nv_rs_shell_quote (utils.mk) carries the whole value through the shell
+# intact; nv_rs_tool_dispatch VAR then loads it into the recipe shell's
+# positional parameters: the whole value as one quoted word when it names
+# an executable, the shell's own split into command and arguments otherwise.
+# Quoting the override as a single word ("$(CARGO)") breaks the command
+# form -- the shell looks for one program named "env CARGO_NET_OFFLINE=true
+# cargo" and fails with status 127. Recipes chain the dispatch with && and
+# put any environment assignments on the final "$@" command, where the
+# tool actually runs.
+nv_rs_tool_dispatch = nv_rs_tool=$(call nv_rs_shell_quote,$($(1))) && { if [ -x "$$nv_rs_tool" ]; then set -- "$$nv_rs_tool"; else set -- $$nv_rs_tool; fi; }
 # TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
 TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
 # NV_RS_UVM_ABI_620 (620 bridge layouts) is derived once in utils.mk from this
@@ -47,19 +60,22 @@ modules:
 	# The audit reads its config through KERNEL_OUTPUT: resolve it as one
 	# word from make's working directory -- the directory the kernel build
 	# above resolves a relative path from -- quote before resolving because
-	# make's own $(realpath) would word-split a spaced path, and export
+	# make's own $(realpath) would word-split a spaced path, clear CDPATH
+	# for the cd because an inherited CDPATH entry can resolve the path
+	# somewhere else and prints its match to stdout ahead of pwd -P (the
+	# same clearing tools/kbuild_m.sh abs_path applies), and export
 	# before cd-ing to ROOT because KERNEL_OUTPUT derived from KDIR is a
 	# make variable, not an environment one, and the checker reads the
 	# environment (silently falling back to the running kernel's config
 	# when the variable never arrives). A failed cd stops the recipe.
-	KERNEL_OUTPUT=$$(cd -- $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P) && \
+	KERNEL_OUTPUT=$$(CDPATH= cd -- $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P) && \
 		export KERNEL_OUTPUT && \
 		cd "$(ROOT)" && \
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(nv_rs_require_kbuild_m)
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/uvm_bridge" NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" modules
-	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
+	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" uvm_bridge
 	cd "$(ROOT)" && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
 # NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
 # Unset, the target stock ABI decides: a full release is used as given; the 580 major gives REFERENCE_DRIVER_VERSION,
@@ -76,7 +92,7 @@ modeset-bridge: modules
 	@test -n "$(NV_RS_MODESET_RELEASE)" || { echo "modeset-bridge: no single driver profile for target stock ABI $(NV_RS_MODESET_TARGET); set NV_RS_MODESET_RELEASE=<release>"; exit 2; }
 	$(nv_rs_require_kbuild_m)
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/modeset_bridge" KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
-	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
+	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" modeset_bridge
 	cd "$(ROOT)" && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
@@ -110,11 +126,11 @@ RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-paylo
 .PHONY: test check check-maintainer
 # Run from repository root so rustup selects the pinned toolchain.
 test:
-	cd "$(ROOT)" && "$(CARGO)" test --workspace
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && "$$@" test --workspace
 .PHONY: test-620
 test-620:
-	cd "$(ROOT)" && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" "$(CARGO)" test --workspace
-	cd "$(ROOT)" && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" "$(CARGO)" clippy --workspace --all-targets -- -D warnings
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" "$$@" test --workspace
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" "$$@" clippy --workspace --all-targets -- -D warnings
 # An sm_70 cubin runs on Volta and Turing only: name another GPU's architecture here, sm_60 for a Tesla P100.
 NATIVE_HELLO_ARCH ?= sm_70
 NATIVE_HELLO_CUBIN := $(ROOT)/target/hardware-hello/native_hello.$(subst _,,$(NATIVE_HELLO_ARCH)).cubin
@@ -124,7 +140,7 @@ NATIVE_HELLO_CUBIN_ESC := $(call nv_rs_make_escape,$(NATIVE_HELLO_CUBIN))
 native-hello: $(ROOT_ESC)/target/hardware-hello/native-hello $(NATIVE_HELLO_CUBIN_ESC)
 $(ROOT_ESC)/target/hardware-hello/native-hello: $(ROOT_ESC)/tests/hardware/native_hello.rs
 	@mkdir -p "$$(dirname -- "$@")"
-	cd "$(ROOT)" && "$(RUSTC)" --edition 2024 -D warnings "$<" -o "$@"
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,RUSTC) && "$$@" --edition 2024 -D warnings "$<" -o "$@"
 # nvcc stays a bare name on purpose: the shell resolves it through PATH, where
 # a spaced directory cannot word-split it the way an absolute $(VAR) tool path can.
 $(NATIVE_HELLO_CUBIN_ESC): $(ROOT_ESC)/tests/hardware/native_hello.cu
@@ -136,9 +152,9 @@ test-native-hello: native-hello
 # Portable verification gate: works on any contributor host without proprietary analysis artifacts (#161).
 # Runs maintainer binary/header oracles automatically when NV_RS_ANALYSIS_ROOT/extracted/kernel is present.
 check:
-	cd "$(ROOT)" && "$(CARGO)" fmt --all -- --check
-	cd "$(ROOT)" && "$(CARGO)" clippy --workspace --all-targets -- -D warnings
-	cd "$(ROOT)" && "$(CARGO)" test --workspace --lib
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && "$$@" fmt --all -- --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && "$$@" clippy --workspace --all-targets -- -D warnings
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && "$$@" test --workspace --lib
 	cd "$(ROOT)" && python3 tools/generate_hardware.py --check
 	cd "$(ROOT)" && python3 tools/driver_profile.py generate --check
 	cd "$(ROOT)" && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
@@ -230,145 +246,145 @@ check-maintainer:
 	cd "$(ROOT)" && python3 tools/generate_kepler_hal_slot_map.py --check || test $$? -eq 77
 	cd "$(ROOT)" && python3 tools/generate_gpfifo_oracle.py --check
 	cd "$(ROOT)" && python3 tools/generate_native_gpfifo_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_native_method_size_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_control_privilege_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_native_method_size_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_control_privilege_oracle.py --check
 	cd "$(ROOT)" && python3 tools/generate_timeout_oracle.py --check
 	cd "$(ROOT)" && python3 tools/generate_thread_timeout_oracle.py --check
 	cd "$(ROOT)" && tools/generate_pf_board_ids.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_timer_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_timer_low_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_timer_delay_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_timer_bindings_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_aspm_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_register_policy_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_dma_caps_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_check_lpwr108.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_clock_pool_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_clock_objects_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_clock_object_metadata.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_owned_clock_templates.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_clock_factory_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_clock_registry_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pcie_power_control_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_vram_size_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_vram_pramin_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_vram_pramin_read_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_bar2_root_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_bar2_bind_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_bar2_tlb_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_clock_preinit_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_instances_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_stage_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_base_pre_init_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_base_load_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_base_post_load_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_bus_stage_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_device_names.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_bios_info_v2_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_low_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_delay_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_bindings_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_aspm_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_register_policy_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_dma_caps_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_check_lpwr108.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_pool_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_objects_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_object_metadata.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_owned_clock_templates.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_clock_factory_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_clock_registry_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pcie_power_control_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_vram_size_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_vram_pramin_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_vram_pramin_read_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_bar2_root_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_bar2_bind_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_bar2_tlb_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_clock_preinit_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_instances_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_stage_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_base_pre_init_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_base_load_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_base_post_load_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_bus_stage_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_device_names.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_bios_info_v2_oracle.py --check
 	cd "$(ROOT)" && python3 tools/gen_engine_set_tables.py --check
 	cd "$(ROOT)" && python3 tools/bringup_verdict.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_engine_dispatch_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_engine_live_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_engine_dispatch_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_engine_live_binary.py
 	cd "$(ROOT)" && python3 tools/first_open_coverage.py --check
-	cd "$(ROOT)" && NV_RS_ENGINE_DISPATCH_ORACLE="$(ROOT)/target/gpu-stage/original-engine-dispatch.txt" NV_RS_ENGINE_LIVE_ORACLE="$(ROOT)/target/gpu-stage/original-engine-live.txt" "$(CARGO)" test -p nv-rs-core --lib gpu::engine_ -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/extract_gv100_firmware.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_mc_load_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_mc_reset_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_nvdec_hs_run_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_bar2_setup_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_bar1_setup_binary.py
-	cd "$(ROOT)" && NV_RS_BAR1_SETUP_ORACLE="$(ROOT)/target/gpu-stage/original-bar1-setup.txt" "$(CARGO)" test -p nv-rs-core --lib mmu::bar1_setup -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_memory_placement_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_fifo_load_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_wpr_blob_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_acr_load_binary.py
-	cd "$(ROOT)" && NV_RS_ACR_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-acr-load.txt" NV_RS_ACR_HS_IMAGE="$(ROOT)/target/gpu-stage/original-acr-hs-image-gv100.bin" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" NV_RS_B3_BAR12_EXTRACT="$(ROOT)/target/trace/b3-bar12-rle.txt" "$(CARGO)" test -p nv-rs-core --lib acr_load -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_pmu_ls_start_binary.py
-	cd "$(ROOT)" && NV_RS_PMU_LS_START_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-ls-start.txt" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$(CARGO)" test -p nv-rs-core --lib pmu_ls_start -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_pmu_fbq_binary.py
-	cd "$(ROOT)" && NV_RS_PMU_FBQ_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-fbq.txt" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$(CARGO)" test -p nv-rs-core --lib pmu_fbq -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_pmu_sample_rings_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_pmu_service_binary.py
-	cd "$(ROOT)" && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$(CARGO)" test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
-	cd "$(ROOT)" && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$(CARGO)" test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored
-	cd "$(ROOT)" && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$(CARGO)" test -p nv-rs-core --lib gpu::pmu_unload:: -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_acr_unload_binary.py
-	cd "$(ROOT)" && NV_RS_ACR_UNLOAD_ORACLE="$(ROOT)/target/gpu-stage/original-acr-unload.txt" NV_RS_ACR_UNLOAD_IMAGE="$(ROOT)/target/gpu-stage/original-acr-unload-image-gv100.bin" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" "$(CARGO)" test -p nv-rs-core --lib acr_unload -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_clock_gating_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_clock_gating_providers_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_graphics_load_binary.py
-	cd "$(ROOT)" && NV_RS_GRAPHICS_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-load.txt" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$(CARGO)" test -p nv-rs-core --lib gr_load_sequence -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_graphics_init_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_graphics_level_binary.py
-	cd "$(ROOT)" && NV_RS_GRAPHICS_LEVEL_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-level.txt" NV_RS_GRAPHICS_INIT_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-init.txt" NV_RS_GRAPHICS_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-load.txt" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$(CARGO)" test -p nv-rs-core --lib gr_init -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_graphics_zbc_binary.py
-	cd "$(ROOT)" && NV_RS_GRAPHICS_ZBC_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-zbc.txt" NV_RS_GRAPHICS_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-load.txt" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$(CARGO)" test -p nv-rs-core --lib zbc -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_graphics_unload_binary.py
-	cd "$(ROOT)" && NV_RS_GRAPHICS_UNLOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-unload.txt" "$(CARGO)" test -p nv-rs-core --lib gr_unload -- --include-ignored
-	cd "$(ROOT)" && NV_RS_GRAPHICS_LEVEL_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-level.txt" NV_RS_PHYSICAL_PROM="$(ROOT)/target/physical/prom-b3.bin" "$(CARGO)" test -p nv-rs-core --lib gr_level -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_gmmu_fault_buffer_size_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_acr_wpr_region_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_lsfm_mask_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_kernel_mc_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_intr_init_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_intr_table_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_mc_init_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_native_shader.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_gr_load_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_gr_netlist_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_fecs_mailbox_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_nbsi_prefix_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_acpi_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_acpi_history_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_ccb_entry_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/gpu_generate_clock_level_program.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_ENGINE_DISPATCH_ORACLE="$(ROOT)/target/gpu-stage/original-engine-dispatch.txt" NV_RS_ENGINE_LIVE_ORACLE="$(ROOT)/target/gpu-stage/original-engine-live.txt" "$$@" test -p nv-rs-core --lib gpu::engine_ -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/extract_gv100_firmware.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_mc_load_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_mc_reset_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_nvdec_hs_run_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_bar2_setup_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_bar1_setup_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_BAR1_SETUP_ORACLE="$(ROOT)/target/gpu-stage/original-bar1-setup.txt" "$$@" test -p nv-rs-core --lib mmu::bar1_setup -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_memory_placement_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_fifo_load_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_wpr_blob_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_acr_load_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_ACR_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-acr-load.txt" NV_RS_ACR_HS_IMAGE="$(ROOT)/target/gpu-stage/original-acr-hs-image-gv100.bin" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" NV_RS_B3_BAR12_EXTRACT="$(ROOT)/target/trace/b3-bar12-rle.txt" "$$@" test -p nv-rs-core --lib acr_load -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_ls_start_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_LS_START_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-ls-start.txt" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$$@" test -p nv-rs-core --lib pmu_ls_start -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_fbq_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_FBQ_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-fbq.txt" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$$@" test -p nv-rs-core --lib pmu_fbq -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_sample_rings_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_pmu_service_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$$@" test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$$@" test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_PMU_SERVICE_ORACLE="$(ROOT)/target/gpu-stage/original-pmu-service.txt" "$$@" test -p nv-rs-core --lib gpu::pmu_unload:: -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_acr_unload_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_ACR_UNLOAD_ORACLE="$(ROOT)/target/gpu-stage/original-acr-unload.txt" NV_RS_ACR_UNLOAD_IMAGE="$(ROOT)/target/gpu-stage/original-acr-unload-image-gv100.bin" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" "$$@" test -p nv-rs-core --lib acr_unload -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_clock_gating_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_clock_gating_providers_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_graphics_load_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_GRAPHICS_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-load.txt" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$$@" test -p nv-rs-core --lib gr_load_sequence -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_graphics_init_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_graphics_level_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_GRAPHICS_LEVEL_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-level.txt" NV_RS_GRAPHICS_INIT_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-init.txt" NV_RS_GRAPHICS_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-load.txt" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$$@" test -p nv-rs-core --lib gr_init -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_graphics_zbc_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_GRAPHICS_ZBC_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-zbc.txt" NV_RS_GRAPHICS_LOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-load.txt" NV_RS_GV100_FIRMWARE="$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw" NV_RS_B3_BAR0_TRANSCRIPT="$(ROOT)/target/trace/b3-bar0.txt" "$$@" test -p nv-rs-core --lib zbc -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_graphics_unload_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_GRAPHICS_UNLOAD_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-unload.txt" "$$@" test -p nv-rs-core --lib gr_unload -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_GRAPHICS_LEVEL_ORACLE="$(ROOT)/target/gpu-stage/original-graphics-level.txt" NV_RS_PHYSICAL_PROM="$(ROOT)/target/physical/prom-b3.bin" "$$@" test -p nv-rs-core --lib gr_level -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_gmmu_fault_buffer_size_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_acr_wpr_region_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_lsfm_mask_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_kernel_mc_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_intr_init_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_intr_table_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_mc_init_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_native_shader.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_gr_load_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_gr_netlist_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_fecs_mailbox_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_nbsi_prefix_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_acpi_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_acpi_history_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_ccb_entry_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_level_program.py --check
 	cd "$(ROOT)" && python3 tools/gpu_generate_clock_owned_oracle.py --check
 	cd "$(ROOT)" && python3 tools/gpu_generate_clock_factory_oracle.py --check
 	cd "$(ROOT)" && python3 tools/gpu_generate_clock_cache_data.py --check
 	cd "$(ROOT)" && python3 tools/gpu_generate_clock_cache_oracle.py --check
 	cd "$(ROOT)" && python3 tools/gpu_generate_clock_inputs_oracle.py --check
 	cd "$(ROOT)" && python3 tools/generate_host_time_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_therm_sensor_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_ce_scrub_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_host_time_bindings.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_thread_registration_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_timer_init_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_gpu_timer_interrupt_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/timer-state-load-oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/timer-alarm-oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/timer-alarm-vectors.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_bar2_timeout_policy_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_timeout_config_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_timeout_registry_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_therm_sensor_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_ce_scrub_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_host_time_bindings.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_thread_registration_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_init_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_interrupt_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/timer-state-load-oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/timer-alarm-oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/timer-alarm-vectors.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_bar2_timeout_policy_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_timeout_config_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_timeout_registry_binary.py --check
 	cd "$(ROOT)" && python3 tools/check_system_time_source.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_fwcopy_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_tail_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_source_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_selection_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_supplied_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_cached_source_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_pf_rom_prom_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_vbios_voltage_map_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/generate_inforom_locate_oracle.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_pf_rom_linux_leaves_binary.py
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_fault_backing_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_fault_default_size_binary.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_channel_bindings_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_fwcopy_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_tail_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_source_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_selection_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_supplied_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_cached_source_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_prom_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_vbios_voltage_map_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_inforom_locate_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_pf_rom_linux_leaves_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_fault_backing_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_fault_default_size_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_channel_bindings_binary.py
 	cd "$(ROOT)" && python3 tools/generate_rmapi_tables.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_rmapi_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_rmapi_binary.py
 	cd "$(ROOT)" && python3 tools/generate_rmapi_class_db.py --check
-	cd "$(ROOT)" && NV_RS_RMAPI_ORACLE="$(ROOT)/target/rmapi/original-rmapi.txt" "$(CARGO)" test -p nv-rs-core --lib rmapi::oracle_tests -- --include-ignored
-	cd "$(ROOT)" && NV_RS_RMAPI_GPU_ORACLE="$(ROOT)/target/rmapi/original-rmapi-gpu.txt" "$(CARGO)" test -p nv-rs-core --lib rmapi::gpu_tests -- --include-ignored
-	cd "$(ROOT)" && NV_RS_RMAPI_CAPTURE="$(RMAPI_CAPTURES)" "$(CARGO)" test -p nv-rs-core --lib rmapi::replay_tests -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_RMAPI_ORACLE="$(ROOT)/target/rmapi/original-rmapi.txt" "$$@" test -p nv-rs-core --lib rmapi::oracle_tests -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_RMAPI_GPU_ORACLE="$(ROOT)/target/rmapi/original-rmapi-gpu.txt" "$$@" test -p nv-rs-core --lib rmapi::gpu_tests -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_RMAPI_CAPTURE="$(RMAPI_CAPTURES)" "$$@" test -p nv-rs-core --lib rmapi::replay_tests -- --include-ignored
 	cd "$(ROOT)" && python3 tools/extract_rmapi_memory_workload.py --check
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_rmapi_memory_binary.py
-	cd "$(ROOT)" && NV_RS_RMAPI_MEMORY_ORACLE="$(ROOT)/target/rmapi/original-rmapi-memory.txt" "$(CARGO)" test -p nv-rs-core --lib rmapi::memory_tests -- --include-ignored
-	cd "$(ROOT)" && "$(REA_PYTHON)" tools/check_uvm_gpu_ops2_binary.py --check
-	cd "$(ROOT)" && NV_RS_UVM_GPU_OPS2_ORACLE="$(ROOT)/target/uvm/original-gpu-ops2.txt" "$(CARGO)" test -p nv-rs-core --lib uvm::gpu_ops2_tests -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_rmapi_memory_binary.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_RMAPI_MEMORY_ORACLE="$(ROOT)/target/rmapi/original-rmapi-memory.txt" "$$@" test -p nv-rs-core --lib rmapi::memory_tests -- --include-ignored
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_uvm_gpu_ops2_binary.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CARGO) && NV_RS_UVM_GPU_OPS2_ORACLE="$(ROOT)/target/uvm/original-gpu-ops2.txt" "$$@" test -p nv-rs-core --lib uvm::gpu_ops2_tests -- --include-ignored
 
 .PHONY: test-host-adapters test-vm-adapters
 test-host-adapters:
-	cd "$(ROOT)" && CARGO="$(CARGO)" "$(REA_PYTHON)" tools/test_gpu_firmware_unpack.py
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && CARGO="$(CARGO)" "$$@" tools/test_gpu_firmware_unpack.py
 	cd "$(ROOT)" && bash tools/test_gpu_firmware_owner.sh
 	cd "$(ROOT)" && bash tools/test_lsf_image_owner.sh
 	cd "$(ROOT)" && sh tools/test_file_cleanup.sh
@@ -386,13 +402,9 @@ test-host-adapters:
 	cd "$(ROOT)" && tools/check_irq_mock.sh
 	cd "$(ROOT)" && tools/test_pci_bridge.sh
 	cd "$(ROOT)" && mkdir -p target
-	# A CC override is either one executable path -- which may itself contain
-	# spaces or an apostrophe -- or a command with arguments (ccache gcc -m64).
-	# nv_rs_shell_quote (utils.mk) carries the whole value through the shell
-	# intact; the dispatch then uses it as one command only when it names an
-	# executable, and lets the shell split it into command and arguments
-	# otherwise.
-	cd "$(ROOT)" && pci_cc=$(call nv_rs_shell_quote,$(CC)); if [ -x "$$pci_cc" ]; then set -- "$$pci_cc"; else set -- $$pci_cc; fi && "$$@" -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
+	# The CC override takes either form (one executable path, or a command
+	# with arguments) through the shared dispatch defined above.
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,CC) && "$$@" -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
 	cd "$(ROOT)" && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.
