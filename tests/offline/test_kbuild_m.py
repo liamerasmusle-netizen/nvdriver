@@ -799,6 +799,7 @@ class KbuildMTests(unittest.TestCase):
         self.assertTrue((nvidia / "shared.o").is_symlink())
         self.assertFalse((nvidia / "nvidia_rs.o").exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses permission checks")
     def test_mirror_refuses_a_group_or_other_writable_directory(self):
         # The mirror name is predictable, so a foreign account could pre-create
         # it; an existing directory that is group/other writable (or not the

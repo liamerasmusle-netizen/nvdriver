@@ -193,8 +193,8 @@ mirror)
 	link_entry() {
 		tmp_link="$2.tmp.$$"
 		rm -f "$tmp_link"
-		ln -s "$1" "$tmp_link"
-		mv -Tf "$tmp_link" "$2"
+		ln -s "$1" "$tmp_link" || { rm -f "$tmp_link"; return 1; }
+		mv -Tf "$tmp_link" "$2" || { rm -f "$tmp_link"; return 1; }
 	}
 
 	# The repo's src/ next to the mirrored kernel-open (see the header): the
